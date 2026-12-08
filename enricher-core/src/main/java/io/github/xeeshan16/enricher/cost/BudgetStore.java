@@ -29,9 +29,9 @@ public interface BudgetStore {
   BudgetUsage usage(BudgetKey key);
 
   /**
-   * Deletes the counters of every window that started before {@code periodStartBefore}; returns
-   * how many. Callers must not pass a time after the start of a window that is still current, or
-   * its spend is forgotten and the tenant can spend its cap again.
+   * Deletes the counters of every window that started before {@code periodStartBefore}; returns how
+   * many. Callers must not pass a time after the start of a window that is still current, or its
+   * spend is forgotten and the tenant can spend its cap again.
    */
   default int purgeWindowsBefore(Instant periodStartBefore) {
     return 0;

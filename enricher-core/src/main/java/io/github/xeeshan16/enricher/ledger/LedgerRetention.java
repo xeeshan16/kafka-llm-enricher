@@ -24,8 +24,8 @@ import org.slf4j.LoggerFactory;
  *       the same input is processed later, so keep results at least as long as an input can still
  *       be replayed: the input topic's retention plus the longest a record can wait on the deferred
  *       topic.
- *   <li><b>expired leases</b> that were never completed or released (a worker died, or its
- *       release failed). They already let the next claim through; deleting them only frees space.
+ *   <li><b>expired leases</b> that were never completed or released (a worker died, or its release
+ *       failed). They already let the next claim through; deleting them only frees space.
  *   <li><b>budget windows</b>, by when the window started. The cut-off never reaches a window that
  *       may still be current, whatever the configured age, because forgetting a current window's
  *       spend would let a tenant spend its cap twice.

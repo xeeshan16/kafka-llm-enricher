@@ -172,8 +172,7 @@ class LedgerRetentionTest {
         .hasEntrySatisfying(
             Kind.COMPLETED_RESULTS, message -> assertThat(message).contains("unavailable"));
     // The default lease purge of a ledger without leases removes nothing; budgets still go.
-    assertThat(report.removed())
-        .isEqualTo(Map.of(Kind.EXPIRED_LEASES, 0, Kind.BUDGET_WINDOWS, 1));
+    assertThat(report.removed()).isEqualTo(Map.of(Kind.EXPIRED_LEASES, 0, Kind.BUDGET_WINDOWS, 1));
   }
 
   @Test
