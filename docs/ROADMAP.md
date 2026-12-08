@@ -6,9 +6,9 @@ by existing tests to copy from. Open a pull request against `dev` (see
 
 ## Delivery and the ledger
 
-- **Scheduled purge** of completed ledger rows and old budget windows (`enricher.ledger.retention`,
-  a `@Scheduled` job calling `purgeCompletedBefore` / `purgeWindowsBefore`, with a metric for rows
-  removed). **good first issue**
+- **Retention by last use**: keep a completed result for `completed-results` after its last ledger
+  hit rather than after it was stored, so inputs that keep coming back stay free. Needs an index on
+  `coalesce(last_hit_at, completed_at)` and a look at what it costs every hit.
 - **Store dead-lettered answers** (opt-in) so that replaying a dead-lettered record does not pay
   again; needs a failure state in the ledger table and a TTL.
 - **Write-ahead "answer received" marker** to close the last duplicate-call window (a worker that
@@ -55,3 +55,11 @@ by existing tests to copy from. Open a pull request against `dev` (see
   of an input topic for a pipeline, relying on the ledger to keep it free.
 - **Per-pipeline dashboards** generated from the configured pipelines by
   `scripts/build-dashboard.py`.
+
+## Done since v0.1.0
+
+- **Scheduled ledger retention** (unreleased): `enricher.ledger.retention.*` removes old completed
+  results, abandoned leases and old budget windows on a schedule, in batches with `SKIP LOCKED` on
+  PostgreSQL, never touching a budget window that may still be current, with meters for rows
+  removed, failures and the last successful run
+  ([ADR 0006](adr/0006-scheduled-ledger-retention.md)).

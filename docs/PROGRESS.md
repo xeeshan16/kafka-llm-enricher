@@ -202,3 +202,27 @@
 - The harness lives in `enricher-app`'s tests rather than its own module, so it runs the exact `application.yml` pipeline and the app's provider wiring; it is in every `./mvnw verify`.
 - Ollama runs as a plain container started by a step, not a service container, so its logs do not bury the report.
 - No image is published to a registry; GHCR publishing is on the roadmap.
+
+## Maintenance (2026-12-08): scheduled ledger retention
+
+**Why:** nothing ever called the ledger's purge methods. A long-running deployment kept one ledger row (with the full enrichment JSON) per distinct input forever, leases left behind by dead workers never went away, and budget counters piled up per tenant and window. The README listed "no scheduled purge yet" as a limitation and the ROADMAP had it as the first ledger item.
+
+**Built**
+
+- `LedgerRetention` in the core: purges completed results, expired leases and budget windows, each after its own age (`0` keeps a kind forever), each on its own so one failure does not stop the others, with a `Report` per run. The budget cut-off is the earlier of the configured age and the first of the current month, so a window that may still be current is never removed.
+- `ResultLedger.purgeExpiredLeasesBefore` and `BudgetStore.purgeWindowsBefore` as default methods (custom stores keep compiling), implemented for the in-memory and PostgreSQL stores.
+- PostgreSQL: purges delete in batches (`ctid = ANY(ARRAY(SELECT ... LIMIT n FOR UPDATE SKIP LOCKED))`), so a backlog never holds locks for long and rows a worker is using are left for the next run. Migration V3 adds a partial index on `lease_expires_at` for `IN_FLIGHT` rows.
+- Starter: `enricher.ledger.retention.*` (off by default), `LedgerRetentionScheduler` (a `SmartLifecycle` daemon thread, no `@EnableScheduling` needed), startup validation, and `LedgerRetentionMetrics` (`enricher.ledger.purged`, `.purge.failures`, the `enricher.ledger.purge` timer, a last-success gauge) when a `MeterRegistry` exists.
+- Docs: [ADR 0006](adr/0006-scheduled-ledger-retention.md), a README section and configuration rows, the metric catalogue in OBSERVABILITY.md, CHANGELOG (Unreleased), ROADMAP (item moved to "Done since v0.1.0", follow-up "retention by last use" added).
+
+**Verified**
+
+- Nothing was compiled locally (Maven Central is not reachable from the build sandbox); a `javac` pass without dependencies showed only missing-dependency errors, no syntax errors. Everything else was verified in CI on `dev`.
+- Run [48064795545](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/48064795545) for `89a05b9`: build with Error Prone and every test passed, including 22 new ones (11 in `LedgerRetentionTest`, 5 Testcontainers tests in `PostgresResultLedgerIT`: the V3 index, a 10-row backlog purged in batches of 3, a row held by another transaction skipped and then removed, expired leases removed while live leases and results stay, batch size validation; 6 starter tests for binding, defaults, lifecycle, bad settings and meters). Format and the clean-clone quick start failed on formatting only.
+- Run [48065549033](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/48065549033) for `c8ef87b` (formatter's diff applied): all six jobs green.
+
+**Notes**
+
+- Off by default: it deletes data, and the right age for results depends on how long inputs can be replayed. The documented rule is the input topic's retention plus the longest deferral.
+- Every instance runs the purge; no leader election. With `SKIP LOCKED` they split the work instead of blocking.
+- Retention counts from when a result was stored, not from its last hit; keeping hot results longer is on the roadmap.

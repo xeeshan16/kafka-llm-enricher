@@ -94,6 +94,17 @@ Prometheus names, as served at `/actuator/prometheus`. Every series also carries
 | `enricher_repairs_total` | counter | `pipeline`, `model`, `result` (`fixed`, `failed`) | Repair prompts for unusable answers. |
 | `enricher_pii_masked_total` | counter | `pipeline`, `type` (`PAN`, `IBAN`, `EMAIL`, `PHONE`, custom) | Distinct values replaced by placeholders in prompts. |
 
+### Ledger retention
+
+Only when `enricher.ledger.retention.enabled=true`.
+
+| Metric | Type | Tags | Meaning |
+|---|---|---|---|
+| `enricher_ledger_purged_total` | counter | `kind` (`completed_results`, `expired_leases`, `budget_windows`) | Rows removed by the scheduled purge. |
+| `enricher_ledger_purge_failures_total` | counter | `kind` | Purges of a kind that failed; the other kinds still ran. |
+| `enricher_ledger_purge_seconds` | timer | `outcome` (`success`, `failure`) | Duration of each run. |
+| `enricher_ledger_purge_last_success_seconds` | gauge | | Start of the last run without failures, in seconds since the epoch (`0` before the first). Alert when `time() - enricher_ledger_purge_last_success_seconds` grows past a few intervals. |
+
 Counters that depend on an event (skips, deferrals, downgrades, repairs) appear after the first
 one.
 

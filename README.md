@@ -198,7 +198,7 @@ Then add an `enricher.pipelines.<name>` block to your configuration. Your existi
 For exactly-once output and a shared ledger, also:
 
 - set `spring.kafka.producer.transaction-id-prefix` to a value **unique per instance** (for example `enricher-${POD_NAME}-`) and `spring.kafka.consumer.isolation-level=read-committed`;
-- add `io.github.xeeshan16:enricher-ledger-postgres` and a `DataSource` (`spring.datasource.*`). The ledger creates its table with its own Flyway history table (`enricher_ledger_schema_history`), so it does not touch your migrations. To apply the DDL yourself, copy [`V1__result_ledger.sql`](enricher-ledger-postgres/src/main/resources/db/enricher-ledger/V1__result_ledger.sql) and set `enricher.ledger.initialize-schema=false`.
+- add `io.github.xeeshan16:enricher-ledger-postgres` and a `DataSource` (`spring.datasource.*`). The ledger creates its table with its own Flyway history table (`enricher_ledger_schema_history`), so it does not touch your migrations. To apply the DDL yourself, copy the migrations in [`db/enricher-ledger`](enricher-ledger-postgres/src/main/resources/db/enricher-ledger) (V1 to V3) and set `enricher.ledger.initialize-schema=false`.
 
 With `spring-boot-starter-actuator` on your classpath you also get the metrics, the model-call and record observations (spans, with a tracing bridge) and the `enricher` health component described in [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
 
@@ -224,6 +224,22 @@ helm install disputes deploy/helm/kafka-llm-enricher \
 ```
 
 CI builds the image, starts the compose stack and runs [`scripts/smoke-test.sh`](scripts/smoke-test.sh) against it, and lints and renders the chart. No image is published to a registry yet.
+
+### Keep the ledger small
+
+The ledger keeps one row per distinct input and the budget store one row per tenant and window. Turn on the scheduled purge to bound them (environment variables work too, for example `ENRICHER_LEDGER_RETENTION_ENABLED=true`):
+
+```yaml
+enricher:
+  ledger:
+    retention:
+      enabled: true
+      completed-results: 14d   # at least the input topic's retention.ms plus the longest deferral
+      expired-leases: 1d
+      budget-windows: 400d
+```
+
+Every instance runs it once an hour. On PostgreSQL it deletes in batches of 1,000 rows with `FOR UPDATE SKIP LOCKED`, so it never waits on rows a worker is using and instances do not block each other. Abandoned leases are found through a small partial index (migration V3; on a very large ledger you can create it `CONCURRENTLY` first, the SQL is in [`V3__expired_lease_index.sql`](enricher-ledger-postgres/src/main/resources/db/enricher-ledger/V3__expired_lease_index.sql)). Alert on `enricher_ledger_purge_last_success_seconds` falling behind. See [ADR 0006](docs/adr/0006-scheduled-ledger-retention.md).
 
 ### Connect a real model
 
@@ -353,6 +369,12 @@ Prometheus metrics cover records by outcome and their latency, model-call latenc
 | `enricher.ledger.busy-retry-interval` | `500ms` | Back-off between redeliveries of a record whose key stays busy. |
 | `enricher.ledger.initialize-schema` | `true` | Create or upgrade the ledger table at startup. |
 | `enricher.ledger.owner` | host name | Name stored with leases, for diagnostics. |
+| `enricher.ledger.retention.enabled` | `false` | Purge old ledger and budget rows on a schedule in every instance (see [Keep the ledger small](#keep-the-ledger-small)). Off by default because it deletes data. |
+| `enricher.ledger.retention.completed-results` | `30d` | Age, from when it was stored, after which a paid answer is removed; that input is paid for again if it comes back. `0` keeps results forever. |
+| `enricher.ledger.retention.expired-leases` | `1d` | Time since a lease lapsed without being completed or released (its worker died) before the row is removed. |
+| `enricher.ledger.retention.budget-windows` | `400d` | Age of a budget window, from its start, after which its counters are removed. A window that may still be current is never removed. |
+| `enricher.ledger.retention.interval` / `initial-delay` | `1h` / `1m` | Pause between runs; wait before the first run. |
+| `enricher.ledger.retention.batch-size` | `1000` | Rows deleted per statement on PostgreSQL. |
 | `enricher.resilience.call-timeout` / `max-attempts` | `30s` / `3` | Per-attempt timeout and attempts per delivery. |
 | `enricher.resilience.initial-backoff` / `max-backoff` | `200ms` / `5s` | Full-jitter back-off between attempts; a provider's `Retry-After` is honoured when longer. |
 | `enricher.rate-limit.requests-per-minute` | `0` (off) | Requests a minute for this instance. With N replicas on one key, about 1/N of the key's quota. |
@@ -534,7 +556,7 @@ Routing in the same test: a record failing 4 times with a retryable error recove
 
 - One duplicate paid call remains possible per crash: a worker that dies after the model answered but before the answer was stored in the ledger. The next attempt pays again. The output stays exactly-once.
 - Unusable answers are not stored, so replaying a dead-lettered record calls the model again.
-- Stored results and budget counters are kept until purged (`ResultLedger.purgeCompletedBefore`, `PostgresBudgetStore.purgeWindowsBefore`); there is no scheduled purge yet.
+- Stored results, abandoned leases and budget counters are kept forever unless `enricher.ledger.retention.enabled=true`. With it on, an input that comes back after its result was purged is paid for again, and every instance scans for old rows each interval (no leader election).
 - Output of a partition becomes visible only when every earlier record of that partition has finished, so a stuck call delays the visibility of later results on its partition (not their processing).
 - Rate limits are per instance, not shared across replicas; give each replica its share of the key's quota.
 - Budgets reserve the worst case (prompt estimate plus the output cap), so a tenant is stopped slightly before its cap would really be reached. Token counts of the fake provider are four-characters-per-token estimates.
@@ -549,7 +571,7 @@ Routing in the same test: a record failing 4 times with a retryable error recove
 ## What I'd do next
 
 - Store dead-lettered answers and add a write-ahead "answer received" marker, to remove the last duplicate-call window.
-- Shared rate limits across replicas, and a scheduled purge of ledger rows and budget windows.
+- Shared rate limits across replicas.
 - An eval gate in CI: fail a prompt or model change that drops accuracy below a stored baseline for a chosen provider, on a larger, multilingual v2 dataset.
 - Publish the image to GHCR on tags, and add Avro/Protobuf input via Schema Registry.
 

@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Scheduled ledger retention, `enricher.ledger.retention.*` (off by default): removes completed
+  results older than `completed-results` (30d), leases that lapsed more than `expired-leases` ago
+  without being completed or released (1d), and budget windows older than `budget-windows` (400d),
+  every `interval` (1h) in a daemon thread of its own. The budget cut-off never reaches a window
+  that may still be current. Each kind is purged on its own; a failure is logged and reported
+  without stopping the others. See ADR 0006.
+- `ResultLedger.purgeExpiredLeasesBefore` and `BudgetStore.purgeWindowsBefore`, as default methods
+  returning `0` so custom implementations keep compiling; implemented by the in-memory and
+  PostgreSQL stores.
+- PostgreSQL migration V3: a partial index on `lease_expires_at` for `IN_FLIGHT` rows.
+- Meters `enricher.ledger.purged`, `enricher.ledger.purge.failures`, the `enricher.ledger.purge`
+  timer and the `enricher.ledger.purge.last.success` gauge when Micrometer is present.
+
+### Changed
+- `PostgresResultLedger.purgeCompletedBefore` deletes in batches (`batch-size`, default 1,000) with
+  `FOR UPDATE SKIP LOCKED` instead of one statement, so a large backlog never holds locks for long
+  and does not wait on rows that workers are using.
+
 ## [0.1.0] - 2026-10-27
 
 First release. Tag `v0.1.0`; usable from JitPack as
