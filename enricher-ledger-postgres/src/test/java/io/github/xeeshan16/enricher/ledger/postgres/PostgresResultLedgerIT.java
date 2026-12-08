@@ -1,6 +1,7 @@
 package io.github.xeeshan16.enricher.ledger.postgres;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.xeeshan16.enricher.ledger.Claim;
 import io.github.xeeshan16.enricher.ledger.LedgerEntry;
@@ -201,6 +202,131 @@ class PostgresResultLedgerIT {
         .isGreaterThanOrEqualTo(1);
     assertThat(ledger.claim(done, TTL)).isInstanceOf(Claim.Acquired.class);
     assertThat(ledger.claim(leased, TTL)).isInstanceOf(Claim.Busy.class);
+  }
+
+  @Test
+  void migrationAddsThePartialLeaseIndex() throws SQLException {
+    assertThat(
+            count(
+                "SELECT count(*) FROM pg_indexes WHERE tablename = 'enricher_result_ledger'"
+                    + " AND indexname = 'enricher_result_ledger_lease_expires_at_idx'"
+                    + " AND indexdef LIKE '%WHERE (status = ''IN_FLIGHT''::text)%'"))
+        .isOne();
+    assertThat(
+            count(
+                "SELECT count(*) FROM "
+                    + LedgerSchema.HISTORY_TABLE
+                    + " WHERE version = '3' AND success"))
+        .isOne();
+  }
+
+  @Test
+  void purgeRemovesABacklogInSeveralBatches() throws SQLException {
+    PostgresResultLedger batched = new PostgresResultLedger(dataSource, "it-purger", 3);
+    List<LedgerKey> backlog = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      LedgerKey key = newKey();
+      batched.claim(key, TTL);
+      batched.complete(key, ENTRY);
+      backlog.add(key);
+    }
+    LedgerKey fresh = newKey();
+    batched.claim(fresh, TTL);
+    batched.complete(fresh, ENTRY);
+    execute(
+        "UPDATE enricher_result_ledger SET completed_at = now() - interval '400 days'"
+            + " WHERE input_hash IN ("
+            + quoted(backlog)
+            + ")");
+
+    // 10 rows in batches of 3: three full batches and a short one.
+    assertThat(batched.purgeCompletedBefore(Instant.now().minus(Duration.ofDays(300))))
+        .isEqualTo(10);
+    assertThat(
+            count(
+                "SELECT count(*) FROM enricher_result_ledger WHERE input_hash IN ("
+                    + quoted(backlog)
+                    + ")"))
+        .isZero();
+    assertThat(batched.claim(fresh, TTL)).isEqualTo(new Claim.Hit(ENTRY));
+  }
+
+  @Test
+  void purgeSkipsARowAnotherTransactionHoldsAndTakesItNextTime() throws Exception {
+    LedgerKey held = newKey();
+    ledger.claim(held, TTL);
+    ledger.complete(held, ENTRY);
+    execute(
+        "UPDATE enricher_result_ledger SET completed_at = now() - interval '500 days'"
+            + " WHERE input_hash = '"
+            + hash(held)
+            + "'");
+    Instant cutoff = Instant.now().minus(Duration.ofDays(450));
+
+    try (Connection lock = dataSource.getConnection()) {
+      lock.setAutoCommit(false);
+      try (Statement s = lock.createStatement()) {
+        s.executeQuery(
+                "SELECT 1 FROM enricher_result_ledger WHERE input_hash = '"
+                    + hash(held)
+                    + "' FOR UPDATE")
+            .close();
+      }
+      // Does not wait for the lock: the row is left for the next run.
+      assertThat(ledger.purgeCompletedBefore(cutoff)).isZero();
+      lock.commit();
+    }
+    assertThat(ledger.purgeCompletedBefore(cutoff)).isOne();
+  }
+
+  @Test
+  void purgeOfExpiredLeasesKeepsLiveLeasesAndResults() throws SQLException {
+    LedgerKey abandoned = newKey();
+    LedgerKey live = newKey();
+    LedgerKey done = newKey();
+    ledger.claim(abandoned, TTL);
+    ledger.claim(live, TTL);
+    ledger.claim(done, TTL);
+    ledger.complete(done, ENTRY);
+    execute(
+        "UPDATE enricher_result_ledger SET lease_expires_at = now() - interval '2 days'"
+            + " WHERE input_hash = '"
+            + hash(abandoned)
+            + "'");
+    execute(
+        "UPDATE enricher_result_ledger SET completed_at = now() - interval '2 days'"
+            + " WHERE input_hash = '"
+            + hash(done)
+            + "'");
+
+    assertThat(ledger.purgeExpiredLeasesBefore(Instant.now().minus(Duration.ofDays(1))))
+        .isGreaterThanOrEqualTo(1);
+    assertThat(
+            count(
+                "SELECT count(*) FROM enricher_result_ledger WHERE input_hash = '"
+                    + hash(abandoned)
+                    + "'"))
+        .isZero();
+    assertThat(ledger.claim(live, TTL)).isInstanceOf(Claim.Busy.class);
+    assertThat(ledger.claim(done, TTL)).isEqualTo(new Claim.Hit(ENTRY));
+    // A purged lease is simply gone: the key starts over with a fresh first attempt.
+    assertThat(ledger.claim(abandoned, TTL)).isInstanceOf(Claim.Acquired.class);
+    assertThat(
+            count(
+                "SELECT attempts FROM enricher_result_ledger WHERE input_hash = '"
+                    + hash(abandoned)
+                    + "'"))
+        .isOne();
+  }
+
+  @Test
+  void rejectsANonPositiveBatchSize() {
+    assertThatThrownBy(() -> new PostgresResultLedger(dataSource, "x", 0))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  private static String quoted(List<LedgerKey> keys) {
+    return String.join(", ", keys.stream().map(k -> "'" + hash(k) + "'").toList());
   }
 
   private static String hash(LedgerKey key) {

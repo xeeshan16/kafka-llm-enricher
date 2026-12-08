@@ -95,17 +95,38 @@ public final class PostgresResultLedger implements ResultLedger {
          AND status = 'IN_FLIGHT' AND lease_token = ?
       """;
 
-  private static final String PURGE =
+  // Purges delete in batches of short, auto-committed statements so that a large backlog never
+  // holds locks for long. SKIP LOCKED leaves rows that a worker is touching right now (a hit, a
+  // late completion) for the next run instead of waiting for them.
+  private static final String PURGE_COMPLETED =
       """
       DELETE FROM enricher_result_ledger
-       WHERE status = 'COMPLETED' AND completed_at < ?
+       WHERE ctid = ANY (ARRAY(
+             SELECT ctid FROM enricher_result_ledger
+              WHERE status = 'COMPLETED' AND completed_at < ?
+              LIMIT ?
+              FOR UPDATE SKIP LOCKED))
       """;
+
+  private static final String PURGE_EXPIRED_LEASES =
+      """
+      DELETE FROM enricher_result_ledger
+       WHERE ctid = ANY (ARRAY(
+             SELECT ctid FROM enricher_result_ledger
+              WHERE status = 'IN_FLIGHT' AND lease_expires_at < ?
+              LIMIT ?
+              FOR UPDATE SKIP LOCKED))
+      """;
+
+  /** Rows deleted per purge statement unless configured otherwise. */
+  public static final int DEFAULT_PURGE_BATCH_SIZE = 1000;
 
   /** Claim, hit and lease lookups race with other workers; retry the sequence a few times. */
   private static final int CLAIM_ROUNDS = 5;
 
   private final DataSource dataSource;
   private final String owner;
+  private final int purgeBatchSize;
 
   /**
    * @param dataSource connections to the database holding {@code enricher_result_ledger}
@@ -113,8 +134,20 @@ public final class PostgresResultLedger implements ResultLedger {
    *     name)
    */
   public PostgresResultLedger(DataSource dataSource, String owner) {
+    this(dataSource, owner, DEFAULT_PURGE_BATCH_SIZE);
+  }
+
+  /**
+   * @param purgeBatchSize rows deleted per statement by the purge methods, which repeat the
+   *     statement until a batch comes back short
+   */
+  public PostgresResultLedger(DataSource dataSource, String owner, int purgeBatchSize) {
     this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
     this.owner = Objects.requireNonNull(owner, "owner");
+    if (purgeBatchSize < 1) {
+      throw new IllegalArgumentException("purgeBatchSize must be positive: " + purgeBatchSize);
+    }
+    this.purgeBatchSize = purgeBatchSize;
   }
 
   @Override
@@ -195,12 +228,30 @@ public final class PostgresResultLedger implements ResultLedger {
 
   @Override
   public int purgeCompletedBefore(Instant completedBefore) {
+    return purgeInBatches(PURGE_COMPLETED, completedBefore, "completed results");
+  }
+
+  @Override
+  public int purgeExpiredLeasesBefore(Instant expiredBefore) {
+    return purgeInBatches(PURGE_EXPIRED_LEASES, expiredBefore, "expired leases");
+  }
+
+  private int purgeInBatches(String sql, Instant before, String what) {
+    int removed = 0;
     try (Connection c = connection();
-        PreparedStatement ps = c.prepareStatement(PURGE)) {
-      ps.setTimestamp(1, Timestamp.from(completedBefore));
-      return ps.executeUpdate();
+        PreparedStatement ps = c.prepareStatement(sql)) {
+      ps.setTimestamp(1, Timestamp.from(before));
+      ps.setInt(2, purgeBatchSize);
+      while (true) {
+        int batch = ps.executeUpdate();
+        removed += batch;
+        if (batch < purgeBatchSize) {
+          return removed;
+        }
+      }
     } catch (SQLException e) {
-      throw new LedgerStoreException("cannot purge the result ledger", e);
+      throw new LedgerStoreException(
+          "cannot purge " + what + " from the result ledger (" + removed + " removed before)", e);
     }
   }
 

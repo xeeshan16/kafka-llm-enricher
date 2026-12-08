@@ -15,7 +15,11 @@ import io.github.xeeshan16.enricher.cost.UsageAccounting;
 import io.github.xeeshan16.enricher.engine.Enricher;
 import io.github.xeeshan16.enricher.engine.LedgeredEnricher;
 import io.github.xeeshan16.enricher.kafka.OrderingMode;
+import io.github.xeeshan16.enricher.ledger.Claim;
 import io.github.xeeshan16.enricher.ledger.InMemoryResultLedger;
+import io.github.xeeshan16.enricher.ledger.LedgerEntry;
+import io.github.xeeshan16.enricher.ledger.LedgerKey;
+import io.github.xeeshan16.enricher.ledger.LedgerRetention;
 import io.github.xeeshan16.enricher.ledger.NoopResultLedger;
 import io.github.xeeshan16.enricher.ledger.ResultLedger;
 import io.github.xeeshan16.enricher.llm.LlmProvider;
@@ -30,7 +34,10 @@ import io.github.xeeshan16.enricher.llm.resilience.ResilientLlmProvider;
 import io.github.xeeshan16.enricher.pipeline.PipelineDefinition;
 import io.github.xeeshan16.enricher.privacy.OutputPiiAction;
 import io.github.xeeshan16.enricher.privacy.PiiDetectors;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration;
@@ -245,7 +252,8 @@ class EnricherAutoConfigurationTest {
             Duration.ofMillis(200),
             Duration.ofMillis(500),
             false,
-            "pod-a");
+            "pod-a",
+            null);
 
     assertThat(EnricherAutoConfiguration.busyBudget(ledger)).isEqualTo(Duration.ofSeconds(62));
     assertThat(EnricherAutoConfiguration.ledgerOwner(ledger)).isEqualTo("pod-a");
@@ -602,5 +610,102 @@ class EnricherAutoConfigurationTest {
                     .getFailure()
                     .hasStackTraceContaining("enricher.pipelines.triage")
                     .hasStackTraceContaining("own input topic"));
+  }
+
+  @Test
+  void ledgerRetentionIsOffByDefault() {
+    runner.run(
+        context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(context).doesNotHaveBean(LedgerRetentionScheduler.class);
+          EnricherProperties.Retention retention =
+              context.getBean(EnricherProperties.class).ledger().retention();
+          assertThat(retention.enabled()).isFalse();
+          assertThat(retention.completedResults()).isEqualTo(Duration.ofDays(30));
+          assertThat(retention.batchSize()).isEqualTo(1000);
+        });
+  }
+
+  @Test
+  void ledgerRetentionBindsItsSettingsAndPurgesTheLedgerBean() {
+    // Results stored by this ledger are dated 2020, so a 7-day retention removes them.
+    InMemoryResultLedger ledger =
+        new InMemoryResultLedger(
+            Clock.fixed(Instant.parse("2020-01-01T00:00:00Z"), ZoneOffset.UTC), "test");
+    LedgerKey key = new LedgerKey("triage", "v1", "fake-1", "sha256:aa");
+    ledger.claim(key, Duration.ofMinutes(1));
+    ledger.complete(key, new LedgerEntry("{}", "fake-1", new TokenUsage(1, 1)));
+    runner
+        .withBean(ResultLedger.class, () -> ledger)
+        .withPropertyValues(
+            "enricher.ledger.retention.enabled=true",
+            "enricher.ledger.retention.completed-results=7d",
+            "enricher.ledger.retention.expired-leases=2h",
+            "enricher.ledger.retention.budget-windows=0",
+            "enricher.ledger.retention.interval=15m")
+        .run(
+            context -> {
+              assertThat(context).hasNotFailed();
+              LedgerRetentionScheduler scheduler = context.getBean(LedgerRetentionScheduler.class);
+              assertThat(scheduler.isRunning()).isTrue();
+              assertThat(scheduler.interval()).isEqualTo(Duration.ofMinutes(15));
+              assertThat(scheduler.retention().policy())
+                  .isEqualTo(
+                      new LedgerRetention.Policy(
+                          Duration.ofDays(7), Duration.ofHours(2), Duration.ZERO));
+
+              LedgerRetention.Report report = scheduler.runOnce();
+
+              assertThat(report.removed())
+                  .containsEntry(LedgerRetention.Kind.COMPLETED_RESULTS, 1)
+                  .doesNotContainKey(LedgerRetention.Kind.BUDGET_WINDOWS);
+              assertThat(ledger.claim(key, Duration.ofMinutes(1)))
+                  .isInstanceOf(Claim.Acquired.class);
+            });
+  }
+
+  @Test
+  void ledgerRetentionStopsWithTheContext() {
+    runner
+        .withPropertyValues("enricher.ledger.retention.enabled=true")
+        .run(
+            context -> {
+              LedgerRetentionScheduler scheduler = context.getBean(LedgerRetentionScheduler.class);
+              assertThat(scheduler.isRunning()).isTrue();
+              context.stop();
+              assertThat(scheduler.isRunning()).isFalse();
+            });
+  }
+
+  @Test
+  void ledgerRetentionRejectsBadSettings() {
+    runner
+        .withPropertyValues(
+            "enricher.ledger.retention.enabled=true", "enricher.ledger.retention.batch-size=0")
+        .run(
+            context ->
+                assertThat(context)
+                    .hasFailed()
+                    .getFailure()
+                    .hasStackTraceContaining("batch-size must be positive"));
+    runner
+        .withPropertyValues(
+            "enricher.ledger.retention.enabled=true",
+            "enricher.ledger.retention.completed-results=-1d")
+        .run(
+            context ->
+                assertThat(context)
+                    .hasFailed()
+                    .getFailure()
+                    .hasStackTraceContaining("completedResults must not be negative"));
+    runner
+        .withPropertyValues(
+            "enricher.ledger.retention.enabled=true", "enricher.ledger.retention.interval=0s")
+        .run(
+            context ->
+                assertThat(context)
+                    .hasFailed()
+                    .getFailure()
+                    .hasStackTraceContaining("interval must be positive"));
   }
 }

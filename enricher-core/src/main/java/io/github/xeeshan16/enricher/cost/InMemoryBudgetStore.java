@@ -1,5 +1,6 @@
 package io.github.xeeshan16.enricher.cost;
 
+import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -39,5 +40,21 @@ public final class InMemoryBudgetStore implements BudgetStore {
   @Override
   public BudgetUsage usage(BudgetKey key) {
     return usage.getOrDefault(key, BudgetUsage.ZERO);
+  }
+
+  @Override
+  public int purgeWindowsBefore(Instant periodStartBefore) {
+    int[] removed = {0};
+    usage
+        .keySet()
+        .removeIf(
+            key -> {
+              boolean old = key.periodStart().isBefore(periodStartBefore);
+              if (old) {
+                removed[0]++;
+              }
+              return old;
+            });
+    return removed[0];
   }
 }

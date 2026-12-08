@@ -49,4 +49,12 @@ public class EnricherMetricsAutoConfiguration {
       PipelineRunner runner, ProviderRateLimiter limiter, LlmProvider provider) {
     return new EnricherMeterBinder(runner, limiter, provider.name());
   }
+
+  /** Rows removed and run times of the ledger retention, when it is enabled. */
+  @Bean
+  @ConditionalOnMissingBean
+  @ConditionalOnBean(LedgerRetentionScheduler.class)
+  public LedgerRetentionMetrics enricherLedgerRetentionMetrics(MeterRegistry registry) {
+    return new LedgerRetentionMetrics(registry);
+  }
 }

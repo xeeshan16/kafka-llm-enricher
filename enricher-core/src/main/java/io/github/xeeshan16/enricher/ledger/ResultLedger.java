@@ -42,4 +42,14 @@ public interface ResultLedger {
 
   /** Deletes completed results older than {@code completedBefore}; returns how many. */
   int purgeCompletedBefore(Instant completedBefore);
+
+  /**
+   * Deletes leases that lapsed before {@code expiredBefore} and were never completed or released,
+   * for example because the worker died or the release failed; returns how many. A lapsed lease
+   * already lets the next claim through, so removing it changes nothing but the table size.
+   * Ledgers that keep no leases return {@code 0}.
+   */
+  default int purgeExpiredLeasesBefore(Instant expiredBefore) {
+    return 0;
+  }
 }

@@ -79,6 +79,19 @@ public final class InMemoryResultLedger implements ResultLedger {
     return before - slots.size();
   }
 
+  @Override
+  public synchronized int purgeExpiredLeasesBefore(Instant expiredBefore) {
+    int before = slots.size();
+    slots
+        .values()
+        .removeIf(
+            s ->
+                s.entry() == null
+                    && s.leaseExpiresAt() != null
+                    && s.leaseExpiresAt().isBefore(expiredBefore));
+    return before - slots.size();
+  }
+
   /** How many claims were answered from a stored result for {@code key}; for tests. */
   public synchronized long hits(LedgerKey key) {
     Slot slot = slots.get(key);

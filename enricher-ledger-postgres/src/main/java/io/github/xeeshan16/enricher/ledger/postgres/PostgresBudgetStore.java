@@ -119,6 +119,7 @@ public final class PostgresBudgetStore implements BudgetStore {
   }
 
   /** Deletes counters of windows that started before {@code periodStartBefore}. */
+  @Override
   public int purgeWindowsBefore(Instant periodStartBefore) {
     try (Connection c = connection();
         PreparedStatement ps = c.prepareStatement(PURGE)) {

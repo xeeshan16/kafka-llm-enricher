@@ -12,6 +12,7 @@ import io.github.xeeshan16.enricher.kafka.KafkaClientFactory;
 import io.github.xeeshan16.enricher.kafka.OutputRecordFactory;
 import io.github.xeeshan16.enricher.kafka.PropertiesKafkaClientFactory;
 import io.github.xeeshan16.enricher.ledger.InMemoryResultLedger;
+import io.github.xeeshan16.enricher.ledger.LedgerRetention;
 import io.github.xeeshan16.enricher.ledger.NoopResultLedger;
 import io.github.xeeshan16.enricher.ledger.ResultLedger;
 import io.github.xeeshan16.enricher.llm.EmbeddingProvider;
@@ -243,7 +244,10 @@ public class EnricherAutoConfiguration {
                   "enricher.ledger.store=postgres needs a single DataSource (spring.datasource.*)");
             }
             yield PostgresLedgerSupport.create(
-                dataSource, ledgerOwner(ledger), ledger.initializeSchema());
+                dataSource,
+                ledgerOwner(ledger),
+                ledger.initializeSchema(),
+                ledger.retention().batchSize());
           }
           case AUTO -> throw new IllegalStateException("unreachable");
         };
@@ -254,6 +258,46 @@ public class EnricherAutoConfiguration {
               + " in-memory ledger does not stop duplicate paid calls across instances");
     }
     return result;
+  }
+
+  /**
+   * Periodic removal of old results, abandoned leases and old budget windows, from {@code
+   * enricher.ledger.retention.*}. Only when {@code enricher.ledger.retention.enabled=true}: it
+   * deletes data, so it is never on by surprise.
+   */
+  @Bean
+  @ConditionalOnMissingBean
+  @ConditionalOnProperty(
+      prefix = "enricher.ledger.retention",
+      name = "enabled",
+      havingValue = "true")
+  public LedgerRetentionScheduler enricherLedgerRetention(
+      EnricherProperties properties,
+      ResultLedger ledger,
+      BudgetStore budgetStore,
+      ObjectProvider<LedgerRetention.Listener> listeners) {
+    EnricherProperties.Retention r = properties.ledger().retention();
+    if (r.batchSize() < 1) {
+      throw new IllegalStateException(
+          "enricher.ledger.retention.batch-size must be positive: " + r.batchSize());
+    }
+    LedgerRetention.Policy policy =
+        new LedgerRetention.Policy(r.completedResults(), r.expiredLeases(), r.budgetWindows());
+    log.info(
+        "ledger retention: completed results {}, expired leases {}, budget windows {} (0 keeps"
+            + " forever); every {}",
+        r.completedResults(),
+        r.expiredLeases(),
+        r.budgetWindows(),
+        r.interval());
+    if (ledger instanceof NoopResultLedger) {
+      log.info("ledger retention: the ledger stores nothing; only budget windows are purged");
+    }
+    return new LedgerRetentionScheduler(
+        new LedgerRetention(ledger, budgetStore, policy, Clock.systemUTC()),
+        r.interval(),
+        r.initialDelay(),
+        () -> listeners.orderedStream().toList());
   }
 
   static String ledgerOwner(EnricherProperties.Ledger ledger) {

@@ -19,11 +19,12 @@ final class PostgresLedgerSupport {
 
   private PostgresLedgerSupport() {}
 
-  static ResultLedger create(DataSource dataSource, String owner, boolean initializeSchema) {
+  static ResultLedger create(
+      DataSource dataSource, String owner, boolean initializeSchema, int purgeBatchSize) {
     if (initializeSchema) {
       LedgerSchema.migrate(dataSource);
     }
-    return new PostgresResultLedger(dataSource, owner);
+    return new PostgresResultLedger(dataSource, owner, purgeBatchSize);
   }
 
   static BudgetStore createBudgetStore(DataSource dataSource, boolean initializeSchema) {

@@ -79,6 +79,7 @@ public record EnricherProperties(
                 Duration.ofMillis(200),
                 Duration.ofMillis(500),
                 true,
+                null,
                 null)
             : ledger;
     topics = topics == null ? new Topics(false, 3, (short) 1) : topics;
@@ -386,6 +387,7 @@ public record EnricherProperties(
    *     LEDGER_BUSY}
    * @param initializeSchema create or upgrade the PostgreSQL table at startup
    * @param owner name stored with leases for diagnostics; defaults to the host name
+   * @param retention periodic removal of old results, abandoned leases and budget windows
    */
   public record Ledger(
       @DefaultValue("auto") LedgerStore store,
@@ -394,7 +396,52 @@ public record EnricherProperties(
       @DefaultValue("200ms") Duration pollInterval,
       @DefaultValue("500ms") Duration busyRetryInterval,
       @DefaultValue("true") boolean initializeSchema,
-      String owner) {}
+      String owner,
+      @DefaultValue Retention retention) {
+
+    public Ledger {
+      retention = retention == null ? Retention.defaults() : retention;
+    }
+  }
+
+  /**
+   * Periodic clean-up of the result ledger and the budget counters, so their tables do not grow
+   * with every distinct input forever. Off by default: turning it on deletes data. A duration of
+   * {@code 0} keeps that kind of row forever.
+   *
+   * @param enabled run the clean-up in this instance; safe on every instance at once
+   * @param completedResults how long a paid answer is kept after it was stored. Replaying an input
+   *     after that pays for it again, so keep it at least as long as the input topic's retention
+   *     plus the longest a record can wait on the deferred topic
+   * @param expiredLeases how long a lease that lapsed without being completed or released (its
+   *     worker died) is kept; it no longer blocks anything
+   * @param budgetWindows how long budget counters are kept after their window started, for spend
+   *     reports; a window that may still be current is never removed
+   * @param interval pause between two runs
+   * @param initialDelay wait before the first run after startup
+   * @param batchSize rows deleted per statement on PostgreSQL, so a large backlog never holds locks
+   *     for long
+   */
+  public record Retention(
+      @DefaultValue("false") boolean enabled,
+      @DefaultValue("30d") Duration completedResults,
+      @DefaultValue("1d") Duration expiredLeases,
+      @DefaultValue("400d") Duration budgetWindows,
+      @DefaultValue("1h") Duration interval,
+      @DefaultValue("1m") Duration initialDelay,
+      @DefaultValue("1000") int batchSize) {
+
+    static Retention defaults() {
+      return new Retention(
+          false,
+          Duration.ofDays(30),
+          Duration.ofDays(1),
+          Duration.ofDays(400),
+          Duration.ofHours(1),
+          Duration.ofMinutes(1),
+          1000);
+    }
+  }
 
   /**
    * Topic creation through Spring Kafka's {@code KafkaAdmin}. Off by default: production topics are

@@ -171,4 +171,54 @@ class EnricherObservabilityAutoConfigurationTest {
                   .isBetween(Duration.ofMillis(25), Duration.ofMillis(35));
             });
   }
+
+  @Test
+  void ledgerRetentionRunsAreMetered() {
+    runner
+        .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+        .withPropertyValues("enricher.ledger.retention.enabled=true")
+        .run(
+            context -> {
+              assertThat(context).hasNotFailed();
+              MeterRegistry registry = context.getBean(MeterRegistry.class);
+              // Every kind has its series from the start, at zero.
+              assertThat(registry.find("enricher.ledger.purged").counters()).hasSize(3);
+              assertThat(registry.find("enricher.ledger.purge.failures").counters()).hasSize(3);
+              assertThat(registry.get("enricher.ledger.purge.last.success").gauge().value())
+                  .isZero();
+
+              context.getBean(LedgerRetentionScheduler.class).runOnce();
+
+              assertThat(
+                      registry
+                          .get("enricher.ledger.purged")
+                          .tag("kind", "completed_results")
+                          .counter()
+                          .count())
+                  .isZero();
+              assertThat(
+                      registry
+                          .get("enricher.ledger.purge")
+                          .tag("outcome", "success")
+                          .timer()
+                          .count())
+                  .isOne();
+              assertThat(registry.get("enricher.ledger.purge.last.success").gauge().value())
+                  .isPositive();
+            });
+  }
+
+  @Test
+  void withoutRetentionThereAreNoRetentionMeters() {
+    runner
+        .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+        .run(
+            context -> {
+              assertThat(context).hasNotFailed();
+              assertThat(context).doesNotHaveBean(LedgerRetentionMetrics.class);
+              assertThat(
+                      context.getBean(MeterRegistry.class).find("enricher.ledger.purged").meters())
+                  .isEmpty();
+            });
+  }
 }
