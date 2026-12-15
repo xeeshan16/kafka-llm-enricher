@@ -176,7 +176,9 @@ class PostgresBudgetStoreIT {
    * One instance with 16 workers (the default max-in-flight) drains 300 records of one tenant with
    * a 20,000-token daily cap. A call reserves 612 tokens (100 prompt + 512 output cap) and uses
    * 160, so at most 122 calls fit. Without a contention wait, records are denied while the workers'
-   * own worst-case reservations fill the cap; with one, only once it is really spent.
+   * own worst-case reservations fill the cap; with one, only once it is really spent. A call takes
+   * 250 ms: with 20 ms, store round trips on a CI runner took about as long as the calls, few
+   * reservations were in flight together and the effect did not show.
    */
   @Test
   void contentionWaitKeepsRecordsThatFitOnPostgres() throws Exception {
@@ -231,7 +233,7 @@ class PostgresBudgetStoreIT {
                         budgets.reserve("triage", tenant, "m", new TokenUsage(100, 512));
                     if (d instanceof BudgetDecision.Granted g) {
                       granted.incrementAndGet();
-                      Thread.sleep(20); // the provider call
+                      Thread.sleep(250); // the provider call
                       budgets.settle(g, new TokenUsage(100, 60));
                     } else {
                       deferred.incrementAndGet();
