@@ -226,3 +226,31 @@
 - Off by default: it deletes data, and the right age for results depends on how long inputs can be replayed. The documented rule is the input topic's retention plus the longest deferral.
 - Every instance runs the purge; no leader election. With `SKIP LOCKED` they split the work instead of blocking.
 - Retention counts from when a result was stored, not from its last hit; keeping hot results longer is on the roadmap.
+
+## Maintenance (2026-12-15): contention is not exhaustion
+
+**Why:** every paid call reserves its worst case (prompt estimate plus `max-output-tokens`) and settles to the real usage afterwards (ADR 0004). With 16 records in flight, those reservations can fill a tenant's remaining budget although the calls give most of it back, and every record that asked for budget meanwhile was denied at once and deferred until the window reset (a day or a month). A denial takes microseconds and a call takes seconds, so a tenant's backlog drained into the deferred topic. The ROADMAP's "budget reservations closer to reality" item pointed at the cost; shrinking the reservation would have given up the hard cap, so this fixes the denial instead.
+
+**Built**
+
+- `TenantBudgets` tracks the reservations it granted and has not settled or refunded, per pipeline, tenant and window. When the store refuses a charge that would fit without them, `reserve` waits on a condition for one to be released and asks the store again, for at most `contentionWait`; a charge that does not fit even without them is denied at once. A release counter read before the refused charge means a release between the refusal and the wait is not missed. The store still decides every grant. `inFlight()` reports the outstanding calls.
+- Starter: `enricher.pipelines.<name>.budget.contention-wait` (default `5s`, negative values fail startup), passed to `TenantBudgets`; `worstLease` now adds the wait to every call of a pipeline with a budget, since a worker waits while holding the ledger key. With the defaults and one repair, (115 s + 5 s) x 2 = 240 s, equal to the default lease, so startup does not warn.
+- The six-argument `TenantBudgets` constructor keeps the old behaviour (no wait) for code that builds budgets by hand.
+- Tests: 6 in `TenantBudgetsTest` (waits through two settles until the call fits, a refund wakes a waiter, immediate denial when the tenant is really out, gives up after the wait, other tenants and windows are not waited for, negative wait rejected) plus the backlog simulation; 2 in `EnricherAutoConfigurationTest` (binding and lease, negative wait fails startup); the same simulation on PostgreSQL in `PostgresBudgetStoreIT`.
+- Docs: [ADR 0007](adr/0007-wait-for-own-in-flight-reservations.md), README (how it works, design trade-off, configuration row, measured table, limitation), CHANGELOG, ROADMAP (done item; follow-ups for store-level reservations across replicas and a wait metric).
+
+**Measured** (CI run [49547494179](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/49547494179), simulated calls): 300 records, 16 workers, 20,000-token cap, 612 tokens reserved and 160 used per call, at most 122 calls fit.
+
+- In memory, 20 ms calls: 79 granted without the wait, 122 with it (12,640 vs 19,520 tokens spent).
+- PostgreSQL, 250 ms calls: 117 granted without the wait, 122 with it (18,720 vs 19,520 tokens).
+- `CostControlIT` outcomes are unchanged from the README table (acme: 5 `fake-1`, 1 `fake-mini`, 6 deferred; spend 10,735 of 12,000 micro-USD).
+
+**Verified**
+
+- Locally: the changed sources compiled with `javac` against stub logging classes, a plain-Java run of the simulation gave the same 79 vs 122, and `google-java-format` 1.35.0 (the version Spotless uses) was applied. Maven Central is not reachable from the build sandbox, so nothing ran under Maven locally.
+- In CI on `dev`: `682cabb` failed test compilation (Error Prone crashed on an `AtomicLong` used for timing in the new test), fixed in `612165b`. In that run every test passed, but the PostgreSQL simulation with 20 ms calls showed no difference between the modes, because store round trips on the runner took about as long as the calls; `e43cd8b` uses 250 ms calls. Several jobs of these runs failed only because the runner could not download Maven from Maven Central and were re-run.
+
+**Notes**
+
+- Reservations held by other replicas are not visible to an instance, so with several replicas on one tenant some early deferrals remain. Store-level reservation columns would fix that and are on the roadmap.
+- The PostgreSQL result above was the first run at 250 ms; the 20 ms version was not kept because it did not exercise the case.

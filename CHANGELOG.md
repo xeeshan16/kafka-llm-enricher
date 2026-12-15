@@ -19,8 +19,19 @@ All notable changes to this project are documented here. The format follows
 - PostgreSQL migration V3: a partial index on `lease_expires_at` for `IN_FLIGHT` rows.
 - Meters `enricher.ledger.purged`, `enricher.ledger.purge.failures`, the `enricher.ledger.purge`
   timer and the `enricher.ledger.purge.last.success` gauge when Micrometer is present.
+- `enricher.pipelines.<name>.budget.contention-wait` (default `5s`) and a `TenantBudgets`
+  constructor taking it: a record that does not fit only because this instance's own in-flight
+  calls still hold their worst-case reservations waits for one of them to settle or be refunded,
+  instead of being deferred, skipped or downgraded at once. The store still decides every grant.
+  See ADR 0007.
+- `TenantBudgets.inFlight()`: calls reserved by this instance and not yet settled or refunded.
 
 ### Changed
+- Pipelines with a budget now wait up to 5 s for their own in-flight calls before applying the
+  over-budget action. In a 16-worker simulation with a 20,000-token cap where 122 calls fit, 79
+  were granted before the rest of the backlog was deferred (117 on PostgreSQL); now all 122 are.
+  Set `budget.contention-wait=0` for the old behaviour.
+  Startup counts the wait in the worst-case ledger lease.
 - `PostgresResultLedger.purgeCompletedBefore` deletes in batches (`batch-size`, default 1,000) with
   `FOR UPDATE SKIP LOCKED` instead of one statement, so a large backlog never holds locks for long
   and does not wait on rows that workers are using.

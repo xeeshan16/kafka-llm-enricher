@@ -24,7 +24,15 @@ by existing tests to copy from. Open a pull request against `dev` (see
   pluggable `TokenEstimator` (for example a tokenizer per model family). **good first issue** for the
   interface, larger for real tokenizers.
 - **Budget reservations closer to reality**: reserve the prompt estimate plus the median output size
-  seen so far instead of the full output cap.
+  seen so far instead of the full output cap. Waiting for in-flight reservations (ADR 0007) removed
+  the worst effect of over-reserving without giving up the hard cap; a smaller reservation would
+  still let a tenant use its last few calls, but needs a bound on how far concurrent calls may
+  cross the cap.
+- **Reservations visible across replicas**: `reserved_tokens` and `reserved_cost_micros` columns
+  in `enricher_budget_usage`, with an expiry for reservations of workers that died, so every
+  replica can tell contention from exhaustion (today only its own in-flight calls are waited for).
+- **A metric for budget waits**: a timer for `contention-wait` waits tagged with pipeline and
+  outcome (granted or denied), next to `enricher.deferred`. **good first issue**
 
 ## Quality and safety
 
@@ -57,6 +65,11 @@ by existing tests to copy from. Open a pull request against `dev` (see
   `scripts/build-dashboard.py`.
 
 ## Done since v0.1.0
+
+- **Contention is not exhaustion** (unreleased): a record that does not fit only because this
+  instance's own in-flight calls hold their worst-case reservations waits for one to settle
+  (`budget.contention-wait`, 5 s) instead of being deferred until the window resets
+  ([ADR 0007](adr/0007-wait-for-own-in-flight-reservations.md)).
 
 - **Scheduled ledger retention** (unreleased): `enricher.ledger.retention.*` removes old completed
   results, abandoned leases and old budget windows on a schedule, in batches with `SKIP LOCKED` on

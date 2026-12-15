@@ -295,7 +295,7 @@ How one record flows:
 1. The consumer loop buffers the record and runs it in its lane (its key within its partition by default). Other lanes keep running, and `poll()` keeps being called, however slow the call is.
 2. The value is parsed and hashed in canonical form; the tenant is resolved and skip rules are checked. A matching rule ends here: a skipped envelope, no call. The prompt is rendered from a masked copy of the event, with the injection guard in front of the system prompt.
 3. `claim` on the ledger key (pipeline, prompt version, model, input hash) returns a stored answer (no call, whatever the budget says), a lease, or "busy" (another worker is calling; wait, then retry later).
-4. With a lease, the tenant's budget reserves the worst case. If it does not fit, the record is downgraded to the fallback model (back to step 3 with that model), skipped, or parked on `<input>.enricher-deferred` until the budget window resets.
+4. With a lease, the tenant's budget reserves the worst case. If it does not fit only because this instance's own in-flight calls still hold their worst-case reservations, the worker waits for one to settle (up to `budget.contention-wait`) and asks again. If it really does not fit, the record is downgraded to the fallback model (back to step 3 with that model), skipped, or parked on `<input>.enricher-deferred` until the budget window resets.
 5. The provider call goes through the retry layer and, per attempt, the rate limiter. The answer is validated against the schema; one that is not JSON or breaks the schema gets a repair prompt (budgeted like any call), and a valid one is scanned for personal data. A usable answer is stored in the ledger before it is published, and the reservation is settled to the real usage.
 6. Finished records are written in offset order, and outputs plus offsets commit in one Kafka transaction per commit interval. `read_committed` consumers never see aborted attempts.
 
@@ -345,6 +345,7 @@ Prometheus metrics cover records by outcome and their latency, model-call latenc
 - **Own consumer loop with key lanes.** A blocking listener cannot keep slow LLM calls from stalling a partition or triggering rebalances, and Spring Kafka's async listeners do not combine with container transactions. See [ADR 0003](docs/adr/0003-own-consumer-loop-with-key-lanes.md).
 - **Cost decisions before the call, in a fixed order.** Skip rules, then the ledger (hits are free even for a tenant out of budget), then a worst-case budget reservation settled to real usage, then the over-budget action. Rate limiting runs per attempt inside the retry layer, so every 429 shrinks the concurrency limit. See [ADR 0004](docs/adr/0004-cost-controls-before-the-call.md).
 - **Budgets that hold across replicas.** A charge is one conditional `INSERT .. ON CONFLICT DO UPDATE .. WHERE` in PostgreSQL, so concurrent instances cannot jointly cross a tenant's cap.
+- **Contention is not exhaustion.** Worst-case reservations of calls still in flight can fill a tenant's remaining budget although they will give most of it back. A record denied only because of this instance's own in-flight reservations waits for one to settle instead of being deferred until the window resets; the store still decides every grant, so the cap stays hard. Reserving less than the worst case was rejected because concurrent workers could then cross the cap. See [ADR 0007](docs/adr/0007-wait-for-own-in-flight-reservations.md).
 - **Safe expressions.** Skip rules and tenant expressions run in SpEL's `SimpleEvaluationContext`: field access, comparisons and string methods, but no type references, constructors or bean access.
 - **Observation API in the core, exporters at the edge.** The framework-free modules depend only on Micrometer's observation API (a no-op without a registry); Spring Boot wires the meter registry, the OpenTelemetry bridge and the exporters. Model-call observations sit inside the retry layer and the rate limiter, so one span is one HTTP exchange and admission waits are not counted as model latency.
 - **Fail at startup, not per record.** Unknown template placeholders, unreadable schemas, invalid SpEL, contradicting budget settings and pipelines that write to their own input topic stop the application with the pipeline name in the error.
@@ -411,6 +412,7 @@ Prometheus metrics cover records by outcome and their latency, model-call latenc
 | `enricher.pipelines.<name>.budget.on-exceeded` | `defer` | `defer` (park on `<input>.enricher-deferred` until the window resets), `skip`, or `downgrade`. |
 | `enricher.pipelines.<name>.budget.fallback-model` | none | Cheaper model for `downgrade`; it has its own ledger entries. |
 | `enricher.pipelines.<name>.budget.after-downgrade` | `defer` | `defer` or `skip`, when even the fallback model does not fit. |
+| `enricher.pipelines.<name>.budget.contention-wait` | `5s` | How long a record may wait for this instance's in-flight calls of the same tenant to settle when only their worst-case reservations stand in the way; `0` applies the over-budget action at once. Counted in the worst-case lease that startup compares with `lease-ttl`. |
 | `enricher.pipelines.<name>.mask-pii` | `pan,iban,email,phone` | Personal data replaced with placeholders (`[PAN_1]`) before the prompt is rendered; `none` turns masking off. |
 | `enricher.pipelines.<name>.mask-fields` | none | Event fields replaced as a whole with `[REDACTED]`, as dot paths (`customer.name`). |
 | `enricher.pipelines.<name>.prompt-guard` | `true` | Prepend the injection guard to the system prompt. |
@@ -529,6 +531,15 @@ Routing in the same test: a record failing 4 times with a retryable error recove
 
 `PostgresBudgetStoreIT`: 16 threads, each with its own store instance, made 640 charges of 100 tokens against one tenant with a 10,000-token cap. 100 were granted, and the counter ended at exactly 10,000.
 
+**In-flight reservations versus a backlog** (CI run [49547494179](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/49547494179), commit `e43cd8b`). 16 workers (the default `max-in-flight`) drain 300 records of one tenant with a 20,000-token cap; each call reserves 612 tokens (100 prompt + 512 output cap) and uses 160, so at most 122 calls fit. Simulated calls, not a model; the numbers measure the budget logic.
+
+| Store, call time | `contention-wait: 0` (0.1.0 behaviour) | `contention-wait: 10s` |
+|---|---|---|
+| In memory (`TenantBudgetsTest`), 20 ms | 79 granted, 221 deferred, 12,640 tokens spent | 122 granted, 178 deferred, 19,520 tokens spent |
+| PostgreSQL (`PostgresBudgetStoreIT`), 250 ms | 117 granted, 183 deferred, 18,720 tokens spent | 122 granted, 178 deferred, 19,520 tokens spent |
+
+Without the wait, records were deferred to the next window while the tenant still had room for them (43 on the in-memory store, 5 on PostgreSQL, where store round trips spread the reservations out). With it, a record is deferred only once the cap is really spent, and spend never crosses it. See [ADR 0007](docs/adr/0007-wait-for-own-in-flight-reservations.md).
+
 #### Adaptive concurrency under 429s
 
 `CostControlIT`, pipeline `throttled`: 40 records, `max-in-flight` 16, a provider that answers 429 (with `Retry-After: 100ms`) whenever more than 3 calls run at once. Rate limiter starting at 16 concurrent calls, halving at most every 200 ms.
@@ -559,7 +570,7 @@ Routing in the same test: a record failing 4 times with a retryable error recove
 - Stored results, abandoned leases and budget counters are kept forever unless `enricher.ledger.retention.enabled=true`. With it on, an input that comes back after its result was purged is paid for again, and every instance scans for old rows each interval (no leader election).
 - Output of a partition becomes visible only when every earlier record of that partition has finished, so a stuck call delays the visibility of later results on its partition (not their processing).
 - Rate limits are per instance, not shared across replicas; give each replica its share of the key's quota.
-- Budgets reserve the worst case (prompt estimate plus the output cap), so a tenant is stopped slightly before its cap would really be reached. Token counts of the fake provider are four-characters-per-token estimates.
+- Budgets reserve the worst case (prompt estimate plus the output cap), so a tenant is stopped slightly before its cap would really be reached. A record only waits for in-flight reservations of its own instance; reservations held by other replicas count like spend, so with several replicas on one tenant a record can still be deferred while those calls are running. Token counts of the fake provider are four-characters-per-token estimates.
 - Deferred records wait in the consumer's memory until their budget window resets; a restart reads them again from the deferred topic.
 - PII detection is pattern-based: names, addresses and national ids need `mask-fields` or a custom `PiiDetector`. The envelope keeps the original event, so the output topic needs the input topic's access controls. See the [threat model](docs/THREAT-MODEL.md).
 - The guard and escaping make prompt injection harder, not impossible: a model can still be steered to a different schema-valid answer. Treat enrichments as advisory input.
