@@ -355,16 +355,21 @@ public class EnricherAutoConfiguration {
   }
 
   /**
-   * Longest a ledger lease must last: the first call and every repair call of the pipeline with the
-   * most repair attempts, each as long as {@link #worstCall}.
+   * Longest a ledger lease must last, over all pipelines: the first call and every repair call,
+   * each as long as {@link #worstCall} plus the budget's {@code contention-wait} when the pipeline
+   * has a budget (each call reserves budget inside the lease and may wait for room).
    */
   static Duration worstLease(EnricherProperties properties) {
-    int repairs =
-        properties.pipelines().values().stream()
-            .mapToInt(EnricherProperties.Pipeline::repairAttempts)
-            .max()
-            .orElse(0);
-    return worstCall(properties).multipliedBy(1L + Math.max(0, repairs));
+    Duration call = worstCall(properties);
+    Duration worst = call;
+    for (EnricherProperties.Pipeline p : properties.pipelines().values()) {
+      Duration perCall = CostPolicies.hasBudget(p) ? call.plus(p.budget().contentionWait()) : call;
+      Duration lease = perCall.multipliedBy(1L + Math.max(0, p.repairAttempts()));
+      if (lease.compareTo(worst) > 0) {
+        worst = lease;
+      }
+    }
+    return worst;
   }
 
   @Bean

@@ -1,6 +1,7 @@
 package io.github.xeeshan16.enricher.cost;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.xeeshan16.enricher.MutableClock;
 import io.github.xeeshan16.enricher.llm.TokenUsage;
@@ -14,6 +15,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 class TenantBudgetsTest {
@@ -24,6 +26,16 @@ class TenantBudgetsTest {
 
   private TenantBudgets budgets(BudgetLimit defaults, Map<String, BudgetLimit> tenants) {
     return new TenantBudgets(store, prices, BudgetPeriod.DAILY, defaults, tenants, clock);
+  }
+
+  private TenantBudgets waiting(BudgetLimit defaults, Duration contentionWait) {
+    return new TenantBudgets(
+        store, prices, BudgetPeriod.DAILY, defaults, Map.of(), clock, contentionWait);
+  }
+
+  private static BudgetDecision.Granted grant(BudgetDecision decision) {
+    assertThat(decision).isInstanceOf(BudgetDecision.Granted.class);
+    return (BudgetDecision.Granted) decision;
   }
 
   @Test
@@ -126,5 +138,182 @@ class TenantBudgetsTest {
     }
     assertThat(granted).hasValue(100);
     assertThat(budgets.usage("p", "acme").tokens()).isEqualTo(10_000);
+  }
+
+  @Test
+  void waitsForItsOwnInFlightCallsInsteadOfDenying() throws Exception {
+    TenantBudgets budgets = waiting(new BudgetLimit(1000, -1), Duration.ofSeconds(10));
+    // Three calls in flight hold 900 of 1000 tokens at their worst case.
+    BudgetDecision.Granted a = grant(budgets.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    BudgetDecision.Granted b = grant(budgets.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    grant(budgets.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    assertThat(budgets.inFlight()).isEqualTo(3);
+
+    try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      Future<BudgetDecision> fourth =
+          pool.submit(() -> budgets.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+      Thread.sleep(150);
+      assertThat(fourth).isNotDone();
+
+      // a settles to 120 tokens: 720 used, still no room for another 300.
+      budgets.settle(a, new TokenUsage(100, 20));
+      Thread.sleep(150);
+      assertThat(fourth).isNotDone();
+
+      // b settles too: 540 used, so the fourth call fits.
+      budgets.settle(b, new TokenUsage(100, 20));
+      assertThat(fourth.get(5, TimeUnit.SECONDS)).isInstanceOf(BudgetDecision.Granted.class);
+    }
+    assertThat(budgets.usage("p", "acme").tokens()).isEqualTo(120 + 120 + 300 + 300);
+    assertThat(budgets.inFlight()).isEqualTo(2);
+  }
+
+  @Test
+  void aRefundAlsoWakesAWaiter() throws Exception {
+    TenantBudgets budgets = waiting(new BudgetLimit(1000, -1), Duration.ofSeconds(10));
+    BudgetDecision.Granted held =
+        grant(budgets.reserve("p", "acme", "big", new TokenUsage(100, 500)));
+
+    try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      Future<BudgetDecision> next =
+          pool.submit(() -> budgets.reserve("p", "acme", "big", new TokenUsage(100, 500)));
+      Thread.sleep(100);
+      assertThat(next).isNotDone();
+      budgets.refund(held);
+      assertThat(next.get(5, TimeUnit.SECONDS)).isInstanceOf(BudgetDecision.Granted.class);
+    }
+    assertThat(budgets.usage("p", "acme")).isEqualTo(new BudgetUsage(600, 200 + 4000, 1));
+  }
+
+  @Test
+  void deniesAtOnceWhenTheTenantIsOutEvenWithoutItsInFlightCalls() {
+    TenantBudgets budgets = waiting(new BudgetLimit(1000, -1), Duration.ofSeconds(30));
+    // 800 tokens really spent, plus one call of 100 in flight.
+    BudgetDecision.Granted spent =
+        grant(budgets.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    budgets.settle(spent, new TokenUsage(300, 500));
+    grant(budgets.reserve("p", "acme", "big", new TokenUsage(50, 50)));
+
+    long start = System.nanoTime();
+    BudgetDecision decision = budgets.reserve("p", "acme", "big", new TokenUsage(100, 200));
+
+    assertThat(decision).isInstanceOf(BudgetDecision.Denied.class);
+    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+    assertThat(((BudgetDecision.Denied) decision).usage().tokens()).isEqualTo(900);
+  }
+
+  @Test
+  void givesUpAfterTheContentionWait() {
+    TenantBudgets budgets = waiting(new BudgetLimit(1000, -1), Duration.ofMillis(200));
+    grant(budgets.reserve("p", "acme", "big", new TokenUsage(100, 500))); // never settles
+
+    long start = System.nanoTime();
+    BudgetDecision decision = budgets.reserve("p", "acme", "big", new TokenUsage(100, 500));
+
+    assertThat(decision).isInstanceOf(BudgetDecision.Denied.class);
+    assertThat(Duration.ofNanos(System.nanoTime() - start))
+        .isGreaterThanOrEqualTo(Duration.ofMillis(200));
+    assertThat(budgets.usage("p", "acme").tokens()).isEqualTo(600);
+  }
+
+  @Test
+  void callsOfOtherTenantsAndOtherWindowsAreNotWaitedFor() {
+    TenantBudgets budgets = waiting(new BudgetLimit(1000, -1), Duration.ofSeconds(30));
+    grant(budgets.reserve("p", "acme", "big", new TokenUsage(100, 500))); // yesterday, in flight
+    clock.advance(Duration.ofDays(1));
+    grant(budgets.reserve("p", "globex", "big", new TokenUsage(100, 500))); // other tenant
+    BudgetDecision.Granted today =
+        grant(budgets.reserve("p", "acme", "big", new TokenUsage(100, 900)));
+    budgets.settle(today, new TokenUsage(100, 900)); // today's window is really spent
+
+    long start = System.nanoTime();
+    BudgetDecision decision = budgets.reserve("p", "acme", "big", new TokenUsage(100, 500));
+
+    assertThat(decision).isInstanceOf(BudgetDecision.Denied.class);
+    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+    assertThat(budgets.inFlight()).isEqualTo(2);
+  }
+
+  @Test
+  void rejectsANegativeContentionWait() {
+    assertThatThrownBy(() -> waiting(BudgetLimit.UNLIMITED, Duration.ofMillis(-1)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("contentionWait");
+  }
+
+  /**
+   * 16 workers (the default {@code max-in-flight}) drain a backlog of 300 records of one tenant
+   * with a 20,000-token cap. Each call reserves 612 tokens (100 prompt + a 512 output cap) and
+   * really uses 160. At most 122 calls can ever fit: the last one needs 121 * 160 + 612 <= 20,000.
+   */
+  @Test
+  void inFlightReservationsNoLongerDeferRecordsThatFit() throws Exception {
+    Simulation denying = simulate(Duration.ZERO);
+    Simulation waiting = simulate(Duration.ofSeconds(10));
+    System.out.println("budget-contention: wait=0s " + denying);
+    System.out.println("budget-contention: wait=10s " + waiting);
+
+    assertThat(waiting.granted()).isEqualTo(122);
+    assertThat(waiting.tokens()).isEqualTo(122 * 160);
+    assertThat(denying.granted()).isLessThanOrEqualTo(waiting.granted());
+    assertThat(denying.tokens()).isLessThanOrEqualTo(20_000);
+  }
+
+  record Simulation(int granted, int deferred, long tokens, long millis) {
+    @Override
+    public String toString() {
+      return "granted="
+          + granted
+          + " deferred="
+          + deferred
+          + " tokens="
+          + tokens
+          + "/20000 elapsed="
+          + millis
+          + "ms";
+    }
+  }
+
+  private Simulation simulate(Duration contentionWait) throws Exception {
+    TenantBudgets budgets =
+        new TenantBudgets(
+            new InMemoryBudgetStore(),
+            new PriceTable(Map.of()),
+            BudgetPeriod.DAILY,
+            new BudgetLimit(20_000, -1),
+            Map.of(),
+            clock,
+            contentionWait);
+    AtomicInteger next = new AtomicInteger();
+    AtomicInteger granted = new AtomicInteger();
+    AtomicInteger deferred = new AtomicInteger();
+    AtomicLong elapsed = new AtomicLong(System.nanoTime());
+    try (ExecutorService pool = Executors.newFixedThreadPool(16)) {
+      List<Future<?>> workers = new ArrayList<>();
+      for (int w = 0; w < 16; w++) {
+        workers.add(
+            pool.submit(
+                () -> {
+                  while (next.getAndIncrement() < 300) {
+                    BudgetDecision d = budgets.reserve("p", "acme", "m", new TokenUsage(100, 512));
+                    if (d instanceof BudgetDecision.Granted g) {
+                      granted.incrementAndGet();
+                      Thread.sleep(20); // the provider call
+                      budgets.settle(g, new TokenUsage(100, 60));
+                    } else {
+                      deferred.incrementAndGet();
+                    }
+                  }
+                  return null;
+                }));
+      }
+      for (Future<?> f : workers) {
+        f.get(60, TimeUnit.SECONDS);
+      }
+    }
+    elapsed.set((System.nanoTime() - elapsed.get()) / 1_000_000);
+    assertThat(budgets.inFlight()).isZero();
+    return new Simulation(
+        granted.get(), deferred.get(), budgets.usage("p", "acme").tokens(), elapsed.get());
   }
 }

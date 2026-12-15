@@ -321,6 +321,9 @@ public record EnricherProperties(
    * @param onExceeded {@code defer}, {@code skip} or {@code downgrade}
    * @param fallbackModel the cheaper model used by {@code downgrade}
    * @param afterDowngrade {@code defer} or {@code skip}, when even the fallback model does not fit
+   * @param contentionWait how long a record may wait for this instance's in-flight calls of the
+   *     same tenant to settle when only their worst-case reservations stand in the way; {@code 0}
+   *     applies the over-budget action at once. It counts towards the ledger lease
    */
   public record Budget(
       @DefaultValue("daily") BudgetPeriod period,
@@ -329,7 +332,8 @@ public record EnricherProperties(
       Map<String, TenantBudget> tenants,
       @DefaultValue("defer") OverBudgetAction onExceeded,
       String fallbackModel,
-      @DefaultValue("defer") OverBudgetAction afterDowngrade) {
+      @DefaultValue("defer") OverBudgetAction afterDowngrade,
+      @DefaultValue("5s") Duration contentionWait) {
 
     public Budget {
       tenants =
@@ -337,6 +341,7 @@ public record EnricherProperties(
       onExceeded = onExceeded == null ? OverBudgetAction.DEFER : onExceeded;
       afterDowngrade = afterDowngrade == null ? OverBudgetAction.DEFER : afterDowngrade;
       period = period == null ? BudgetPeriod.DAILY : period;
+      contentionWait = contentionWait == null ? Duration.ofSeconds(5) : contentionWait;
     }
   }
 

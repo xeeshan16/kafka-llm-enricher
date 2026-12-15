@@ -353,6 +353,7 @@ class EnricherAutoConfigurationTest {
               assertThat(budgets.limitFor("someone")).isEqualTo(new BudgetLimit(-1, 25_000_000));
               // A tenant entry overrides what it sets and inherits the rest.
               assertThat(budgets.limitFor("acme")).isEqualTo(new BudgetLimit(1000, 25_000_000));
+              assertThat(budgets.contentionWait()).isEqualTo(Duration.ofSeconds(5));
 
               PipelineRegistry.PipelineRuntime runtime =
                   context.getBean(PipelineRegistry.class).runtime("triage");
@@ -454,6 +455,42 @@ class EnricherAutoConfigurationTest {
                         EnricherAutoConfiguration.worstLease(
                             context.getBean(EnricherProperties.class)))
                     .isEqualTo(Duration.ofSeconds(345)));
+  }
+
+  @Test
+  void contentionWaitBindsAndCountsTowardsTheLease() {
+    runner
+        .withPropertyValues(
+            "enricher.pipelines.triage.repair-attempts=1",
+            "enricher.pipelines.triage.budget.max-tokens=1000",
+            "enricher.pipelines.triage.budget.contention-wait=20s")
+        .run(
+            context -> {
+              assertThat(context).hasNotFailed();
+              TenantBudgets budgets =
+                  (TenantBudgets) context.getBean(CostPolicies.class).policy("triage").budgets();
+              assertThat(budgets.contentionWait()).isEqualTo(Duration.ofSeconds(20));
+              // (115 s worst call + 20 s waiting for budget) for the first call and one repair.
+              assertThat(
+                      EnricherAutoConfiguration.worstLease(
+                          context.getBean(EnricherProperties.class)))
+                  .isEqualTo(Duration.ofSeconds(270));
+            });
+  }
+
+  @Test
+  void negativeContentionWaitFailsStartup() {
+    runner
+        .withPropertyValues(
+            "enricher.pipelines.triage.budget.max-tokens=1000",
+            "enricher.pipelines.triage.budget.contention-wait=-1s")
+        .run(
+            context ->
+                assertThat(context)
+                    .hasFailed()
+                    .getFailure()
+                    .hasStackTraceContaining("enricher.pipelines.triage")
+                    .hasStackTraceContaining("must not be negative"));
   }
 
   @Test

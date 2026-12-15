@@ -114,7 +114,8 @@ public final class CostPolicies {
       }
     }
     TenantBudgets budgets =
-        new TenantBudgets(store, prices, b.period(), defaults, perTenant, clock);
+        new TenantBudgets(
+            store, prices, b.period(), defaults, perTenant, clock, b.contentionWait());
     return new CostPolicy(
         rules, tenants, budgets, b.onExceeded(), b.fallbackModel(), b.afterDowngrade());
   }

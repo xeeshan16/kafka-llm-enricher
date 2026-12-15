@@ -11,6 +11,7 @@ import io.github.xeeshan16.enricher.cost.PriceTable;
 import io.github.xeeshan16.enricher.cost.TenantBudgets;
 import io.github.xeeshan16.enricher.llm.TokenUsage;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -21,6 +22,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -167,6 +170,84 @@ class PostgresBudgetStoreIT {
     assertThat(b.reserve("triage", tenant, "m", new TokenUsage(100, 300)))
         .isInstanceOf(BudgetDecision.Granted.class);
     assertThat(b.usage("triage", tenant).costMicros()).isEqualTo(200 + 700);
+  }
+
+  /**
+   * One instance with 16 workers (the default max-in-flight) drains 300 records of one tenant with
+   * a 20,000-token daily cap. A call reserves 612 tokens (100 prompt + 512 output cap) and uses
+   * 160, so at most 122 calls fit. Without a contention wait, records are denied while the workers'
+   * own worst-case reservations fill the cap; with one, only once it is really spent.
+   */
+  @Test
+  void contentionWaitKeepsRecordsThatFitOnPostgres() throws Exception {
+    int[] denying = drain(Duration.ZERO);
+    int[] waiting = drain(Duration.ofSeconds(10));
+    System.out.println(
+        "budget: contention wait=0s granted="
+            + denying[0]
+            + " deferred="
+            + denying[1]
+            + " tokens="
+            + denying[2]
+            + "/20000");
+    System.out.println(
+        "budget: contention wait=10s granted="
+            + waiting[0]
+            + " deferred="
+            + waiting[1]
+            + " tokens="
+            + waiting[2]
+            + "/20000");
+    assertThat(waiting[0]).isEqualTo(122);
+    assertThat(waiting[2]).isEqualTo(122 * 160);
+    assertThat(denying[0]).isLessThanOrEqualTo(waiting[0]);
+    assertThat(denying[2]).isLessThanOrEqualTo(20_000);
+  }
+
+  /** Returns granted, deferred and tokens spent. */
+  private static int[] drain(Duration contentionWait) throws Exception {
+    Clock clock = Clock.fixed(Instant.parse("2026-10-24T12:00:00Z"), ZoneOffset.UTC);
+    String tenant = "contended-" + UUID.randomUUID();
+    TenantBudgets budgets =
+        new TenantBudgets(
+            new PostgresBudgetStore(dataSource),
+            new PriceTable(Map.of()),
+            BudgetPeriod.DAILY,
+            new BudgetLimit(20_000, -1),
+            Map.of(),
+            clock,
+            contentionWait);
+    AtomicInteger next = new AtomicInteger();
+    AtomicInteger granted = new AtomicInteger();
+    AtomicInteger deferred = new AtomicInteger();
+    try (ExecutorService pool = Executors.newFixedThreadPool(16)) {
+      List<Future<?>> workers = new ArrayList<>();
+      for (int w = 0; w < 16; w++) {
+        workers.add(
+            pool.submit(
+                () -> {
+                  while (next.getAndIncrement() < 300) {
+                    BudgetDecision d =
+                        budgets.reserve("triage", tenant, "m", new TokenUsage(100, 512));
+                    if (d instanceof BudgetDecision.Granted g) {
+                      granted.incrementAndGet();
+                      Thread.sleep(20); // the provider call
+                      budgets.settle(g, new TokenUsage(100, 60));
+                    } else {
+                      deferred.incrementAndGet();
+                    }
+                  }
+                  return null;
+                }));
+      }
+      for (Future<?> f : workers) {
+        f.get(120, TimeUnit.SECONDS);
+      }
+    }
+    assertThat(budgets.inFlight()).isZero();
+    return new int[] {
+      granted.get(), deferred.get(), (int) budgets.usage("triage", tenant).tokens()
+    };
   }
 
   @Test

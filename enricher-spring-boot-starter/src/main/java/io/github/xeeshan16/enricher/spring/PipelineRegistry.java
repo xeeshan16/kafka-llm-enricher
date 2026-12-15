@@ -127,6 +127,9 @@ public final class PipelineRegistry {
     if (b.fallbackModel() != null && b.fallbackModel().equals(p.model())) {
       throw new IllegalArgumentException("budget.fallback-model must differ from model");
     }
+    if (b.contentionWait().isNegative()) {
+      throw new IllegalArgumentException("budget.contention-wait must not be negative");
+    }
   }
 
   private static PipelineDefinition toDefinition(String name, EnricherProperties.Pipeline p) {
