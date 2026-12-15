@@ -15,7 +15,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 class TenantBudgetsTest {
@@ -287,7 +286,7 @@ class TenantBudgetsTest {
     AtomicInteger next = new AtomicInteger();
     AtomicInteger granted = new AtomicInteger();
     AtomicInteger deferred = new AtomicInteger();
-    AtomicLong elapsed = new AtomicLong(System.nanoTime());
+    long start = System.nanoTime();
     try (ExecutorService pool = Executors.newFixedThreadPool(16)) {
       List<Future<?>> workers = new ArrayList<>();
       for (int w = 0; w < 16; w++) {
@@ -311,9 +310,9 @@ class TenantBudgetsTest {
         f.get(60, TimeUnit.SECONDS);
       }
     }
-    elapsed.set((System.nanoTime() - elapsed.get()) / 1_000_000);
+    long millis = (System.nanoTime() - start) / 1_000_000;
     assertThat(budgets.inFlight()).isZero();
     return new Simulation(
-        granted.get(), deferred.get(), budgets.usage("p", "acme").tokens(), elapsed.get());
+        granted.get(), deferred.get(), budgets.usage("p", "acme").tokens(), millis);
   }
 }
