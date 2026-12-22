@@ -354,6 +354,8 @@ class EnricherAutoConfigurationTest {
               // A tenant entry overrides what it sets and inherits the rest.
               assertThat(budgets.limitFor("acme")).isEqualTo(new BudgetLimit(1000, 25_000_000));
               assertThat(budgets.contentionWait()).isEqualTo(Duration.ofSeconds(5));
+              // Reservations count as in flight for other instances as long as a ledger lease.
+              assertThat(budgets.reservationTtl()).isEqualTo(Duration.ofMinutes(4));
 
               PipelineRegistry.PipelineRuntime runtime =
                   context.getBean(PipelineRegistry.class).runtime("triage");
@@ -463,13 +465,15 @@ class EnricherAutoConfigurationTest {
         .withPropertyValues(
             "enricher.pipelines.triage.repair-attempts=1",
             "enricher.pipelines.triage.budget.max-tokens=1000",
-            "enricher.pipelines.triage.budget.contention-wait=20s")
+            "enricher.pipelines.triage.budget.contention-wait=20s",
+            "enricher.ledger.lease-ttl=6m")
         .run(
             context -> {
               assertThat(context).hasNotFailed();
               TenantBudgets budgets =
                   (TenantBudgets) context.getBean(CostPolicies.class).policy("triage").budgets();
               assertThat(budgets.contentionWait()).isEqualTo(Duration.ofSeconds(20));
+              assertThat(budgets.reservationTtl()).isEqualTo(Duration.ofMinutes(6));
               // (115 s worst call + 20 s waiting for budget) for the first call and one repair.
               assertThat(
                       EnricherAutoConfiguration.worstLease(

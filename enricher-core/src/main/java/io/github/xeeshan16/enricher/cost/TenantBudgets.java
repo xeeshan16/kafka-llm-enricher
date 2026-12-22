@@ -7,6 +7,9 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
@@ -28,8 +31,17 @@ import org.slf4j.LoggerFactory;
  * would fit once this instance's outstanding reservations were gone, {@link #reserve} waits for one
  * of them to settle or be refunded and tries again, for at most {@code contentionWait}. A charge
  * that does not fit even without them is denied at once. The store still decides every grant, so
- * the cap stays as hard as before; only the moment of giving up changes. Reservations held by other
- * instances are not visible here and are treated like spend.
+ * the cap stays as hard as before; only the moment of giving up changes.
+ *
+ * <p><b>Other instances.</b> Every grant is recorded in the store as a reservation that expires
+ * after {@code reservationTtl}. When the store tracks reservations ({@link BudgetStore#inFlight} is
+ * not empty, as on PostgreSQL), the in-flight calls of every instance sharing it count as
+ * contention, not only this one's. This instance hears of its own releases at once; for those of
+ * other instances it asks the store again with a backoff from {@value #MIN_POLL_MILLIS} ms to
+ * {@value #MAX_POLL_MILLIS} ms, only while their calls are what stands in the way. A reservation
+ * whose ttl passed (its worker died) counts as spend, so a dead worker never makes anyone wait.
+ * With a store that does not track reservations, only this instance's in-flight calls are known and
+ * those of other instances are treated like spend.
  *
  * <p>A call whose answer later fails validation still costs money and stays charged; only a call
  * that produced no answer at all (a provider error, a timeout) is refunded.
@@ -38,6 +50,12 @@ public final class TenantBudgets implements BudgetGuard {
 
   private static final Logger log = LoggerFactory.getLogger(TenantBudgets.class);
 
+  /** How long a reservation counts as in flight unless set: the default ledger lease. */
+  public static final Duration DEFAULT_RESERVATION_TTL = Duration.ofMinutes(4);
+
+  static final long MIN_POLL_MILLIS = 20;
+  static final long MAX_POLL_MILLIS = 250;
+
   private final BudgetStore store;
   private final PriceTable prices;
   private final BudgetPeriod period;
@@ -45,6 +63,7 @@ public final class TenantBudgets implements BudgetGuard {
   private final Map<String, BudgetLimit> tenantLimits;
   private final Clock clock;
   private final Duration contentionWait;
+  private final Duration reservationTtl;
 
   private final ReentrantLock lock = new ReentrantLock();
   private final Condition released = lock.newCondition();
@@ -58,6 +77,12 @@ public final class TenantBudgets implements BudgetGuard {
     Outstanding plus(long t, long c, int n) {
       return new Outstanding(tokens + t, costMicros + c, calls + n);
     }
+  }
+
+  /** Why a refused charge is worth waiting for: whose in-flight calls stand in the way. */
+  private enum Holders {
+    ONLY_MINE,
+    OTHERS_TOO
   }
 
   /**
@@ -79,9 +104,9 @@ public final class TenantBudgets implements BudgetGuard {
   /**
    * @param defaultLimit caps for tenants without an entry in {@code tenantLimits}
    * @param tenantLimits caps per tenant id
-   * @param contentionWait longest time {@link #reserve} waits for this instance's in-flight
-   *     reservations of the same tenant and window to settle when only they stand in the way;
-   *     {@link Duration#ZERO} denies at once
+   * @param contentionWait longest time {@link #reserve} waits for in-flight reservations of the
+   *     same tenant and window to settle when only they stand in the way; {@link Duration#ZERO}
+   *     denies at once
    */
   public TenantBudgets(
       BudgetStore store,
@@ -91,6 +116,36 @@ public final class TenantBudgets implements BudgetGuard {
       Map<String, BudgetLimit> tenantLimits,
       Clock clock,
       Duration contentionWait) {
+    this(
+        store,
+        prices,
+        period,
+        defaultLimit,
+        tenantLimits,
+        clock,
+        contentionWait,
+        DEFAULT_RESERVATION_TTL);
+  }
+
+  /**
+   * @param defaultLimit caps for tenants without an entry in {@code tenantLimits}
+   * @param tenantLimits caps per tenant id
+   * @param contentionWait longest time {@link #reserve} waits for in-flight reservations of the
+   *     same tenant and window to settle when only they stand in the way; {@link Duration#ZERO}
+   *     denies at once
+   * @param reservationTtl how long a grant counts as in flight for other instances if it is never
+   *     settled or refunded; keep it at least as long as the longest call, the ledger lease is a
+   *     good value
+   */
+  public TenantBudgets(
+      BudgetStore store,
+      PriceTable prices,
+      BudgetPeriod period,
+      BudgetLimit defaultLimit,
+      Map<String, BudgetLimit> tenantLimits,
+      Clock clock,
+      Duration contentionWait,
+      Duration reservationTtl) {
     this.store = Objects.requireNonNull(store, "store");
     this.prices = Objects.requireNonNull(prices, "prices");
     this.period = Objects.requireNonNull(period, "period");
@@ -100,6 +155,10 @@ public final class TenantBudgets implements BudgetGuard {
     this.contentionWait = Objects.requireNonNull(contentionWait, "contentionWait");
     if (contentionWait.isNegative()) {
       throw new IllegalArgumentException("contentionWait must not be negative: " + contentionWait);
+    }
+    this.reservationTtl = Objects.requireNonNull(reservationTtl, "reservationTtl");
+    if (reservationTtl.isNegative() || reservationTtl.isZero()) {
+      throw new IllegalArgumentException("reservationTtl must be positive: " + reservationTtl);
     }
   }
 
@@ -113,6 +172,10 @@ public final class TenantBudgets implements BudgetGuard {
 
   public Duration contentionWait() {
     return contentionWait;
+  }
+
+  public Duration reservationTtl() {
+    return reservationTtl;
   }
 
   /** Spend of {@code tenant} on {@code pipeline} in the current window. */
@@ -135,40 +198,50 @@ public final class TenantBudgets implements BudgetGuard {
     BudgetLimit limit = limitFor(tenant);
     long tokens = estimate.totalTokens();
     long cost = prices.costMicros(model, estimate);
+    UUID id = UUID.randomUUID();
     long deadline = 0;
+    long pollMillis = MIN_POLL_MILLIS;
     boolean waited = false;
     while (true) {
       long seen = releasesSeen();
       Instant now = clock.instant();
       BudgetKey key = new BudgetKey(pipeline, tenant, period.start(now));
-      if (store.tryCharge(key, tokens, cost, limit)) {
+      if (store.tryReserve(key, id, tokens, cost, limit, reservationTtl)) {
         track(key, tokens, cost, 1);
         if (waited) {
           log.debug(
               "pipeline={} tenant={} granted after waiting for in-flight calls", pipeline, tenant);
         }
-        return new BudgetDecision.Granted(key, model, tokens, cost);
+        return new BudgetDecision.Granted(key, model, tokens, cost, id);
       }
       BudgetUsage used = store.usage(key);
-      if (contentionWait.isZero() || !fitsWithoutOwnInFlight(key, used, limit, tokens, cost)) {
+      Holders holders =
+          contentionWait.isZero() ? null : fitsWithoutInFlight(key, used, limit, tokens, cost);
+      if (holders == null) {
         return new BudgetDecision.Denied(key, used, limit, period.next(now));
       }
       if (!waited) {
         waited = true;
         deadline = System.nanoTime() + contentionWait.toNanos();
         log.debug(
-            "pipeline={} tenant={} budget held by in-flight calls; waiting up to {}",
+            "pipeline={} tenant={} budget held by in-flight calls ({}); waiting up to {}",
             pipeline,
             tenant,
+            holders,
             contentionWait);
       }
-      if (!awaitRelease(seen, deadline)) {
+      // Our own releases wake us; other instances' can only be seen by asking the store again.
+      long poll = holders == Holders.OTHERS_TOO ? pollMillis : 0;
+      if (!awaitRelease(seen, deadline, poll)) {
         log.debug(
             "pipeline={} tenant={} in-flight calls did not free the budget within {}",
             pipeline,
             tenant,
             contentionWait);
         return new BudgetDecision.Denied(key, store.usage(key), limit, period.next(now));
+      }
+      if (poll > 0) {
+        pollMillis = Math.min(MAX_POLL_MILLIS, pollMillis * 2);
       }
     }
   }
@@ -178,7 +251,9 @@ public final class TenantBudgets implements BudgetGuard {
     try {
       long tokens = actual.totalTokens() - grant.tokens();
       long cost = prices.costMicros(grant.model(), actual) - grant.costMicros();
-      if (tokens != 0 || cost != 0) {
+      if (grant.reservation() != null) {
+        store.settleReservation(grant.key(), grant.reservation(), tokens, cost, 0);
+      } else if (tokens != 0 || cost != 0) {
         store.adjust(grant.key(), tokens, cost, 0);
       }
     } finally {
@@ -189,30 +264,58 @@ public final class TenantBudgets implements BudgetGuard {
   @Override
   public void refund(BudgetDecision.Granted grant) {
     try {
-      store.adjust(grant.key(), -grant.tokens(), -grant.costMicros(), -1);
+      if (grant.reservation() != null) {
+        store.settleReservation(
+            grant.key(), grant.reservation(), -grant.tokens(), -grant.costMicros(), -1);
+      } else {
+        store.adjust(grant.key(), -grant.tokens(), -grant.costMicros(), -1);
+      }
     } finally {
       release(grant);
     }
   }
 
   /**
-   * Whether the charge would fit if this instance's outstanding reservations of {@code key} had all
-   * settled to nothing, and there are some to wait for.
+   * Whether the charge would fit if the in-flight reservations of {@code key} had all settled to
+   * nothing, and whose they are; {@code null} when it would not fit or nothing is in flight. Uses
+   * the store's view of every instance when it has one, otherwise only this instance's.
    */
-  private boolean fitsWithoutOwnInFlight(
+  private Holders fitsWithoutInFlight(
       BudgetKey key, BudgetUsage used, BudgetLimit limit, long tokens, long cost) {
+    Optional<BudgetUsage> shared = store.inFlight(key);
+    Outstanding mine;
     lock.lock();
     try {
-      Outstanding mine = outstanding.get(key);
-      if (mine == null || mine.calls() <= 0) {
-        return false;
-      }
-      return limit.allows(
-          Math.max(0, used.tokens() - mine.tokens()) + tokens,
-          Math.max(0, used.costMicros() - mine.costMicros()) + cost);
+      mine = outstanding.getOrDefault(key, new Outstanding(0, 0, 0));
     } finally {
       lock.unlock();
     }
+    long heldTokens;
+    long heldCost;
+    long heldCalls;
+    boolean others;
+    if (shared.isPresent()) {
+      heldTokens = shared.get().tokens();
+      heldCost = shared.get().costMicros();
+      heldCalls = shared.get().calls();
+      others = heldCalls > mine.calls();
+    } else {
+      heldTokens = mine.tokens();
+      heldCost = mine.costMicros();
+      heldCalls = mine.calls();
+      others = false;
+    }
+    if (heldCalls <= 0) {
+      return null;
+    }
+    boolean fits =
+        limit.allows(
+            Math.max(0, used.tokens() - heldTokens) + tokens,
+            Math.max(0, used.costMicros() - heldCost) + cost);
+    if (!fits) {
+      return null;
+    }
+    return others ? Holders.OTHERS_TOO : Holders.ONLY_MINE;
   }
 
   private long releasesSeen() {
@@ -224,14 +327,26 @@ public final class TenantBudgets implements BudgetGuard {
     }
   }
 
-  /** Waits until a reservation is released after {@code seen}; false once the deadline passed. */
-  private boolean awaitRelease(long seen, long deadline) {
+  /**
+   * Waits until this instance releases a reservation after {@code seen}, or for at most {@code
+   * pollMillis} when that is positive; false once the deadline passed.
+   */
+  private boolean awaitRelease(long seen, long deadline, long pollMillis) {
     lock.lock();
     try {
+      long pollUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pollMillis);
       while (releases == seen) {
-        long left = deadline - System.nanoTime();
+        long now = System.nanoTime();
+        long left = deadline - now;
         if (left <= 0) {
           return false;
+        }
+        if (pollMillis > 0) {
+          long untilPoll = pollUntil - now;
+          if (untilPoll <= 0) {
+            return true;
+          }
+          left = Math.min(left, untilPoll);
         }
         released.awaitNanos(left);
       }

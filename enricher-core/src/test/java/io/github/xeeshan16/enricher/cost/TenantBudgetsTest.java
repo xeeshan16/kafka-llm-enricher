@@ -240,6 +240,126 @@ class TenantBudgetsTest {
         .hasMessageContaining("contentionWait");
   }
 
+  /** Shares counters but not reservations, like a custom store written before they existed. */
+  private static final class CountersOnly implements BudgetStore {
+    private final InMemoryBudgetStore counters = new InMemoryBudgetStore();
+
+    @Override
+    public boolean tryCharge(BudgetKey key, long tokens, long costMicros, BudgetLimit limit) {
+      return counters.tryCharge(key, tokens, costMicros, limit);
+    }
+
+    @Override
+    public void adjust(BudgetKey key, long tokens, long costMicros, long calls) {
+      counters.adjust(key, tokens, costMicros, calls);
+    }
+
+    @Override
+    public BudgetUsage usage(BudgetKey key) {
+      return counters.usage(key);
+    }
+  }
+
+  /** One replica of a pipeline: its own {@link TenantBudgets} on a store shared with others. */
+  private TenantBudgets replica(BudgetStore shared, Duration reservationTtl) {
+    return new TenantBudgets(
+        shared,
+        prices,
+        BudgetPeriod.DAILY,
+        new BudgetLimit(1000, -1),
+        Map.of(),
+        clock,
+        Duration.ofSeconds(10),
+        reservationTtl);
+  }
+
+  private BudgetKey acmeToday() {
+    return new BudgetKey("p", "acme", BudgetPeriod.DAILY.start(clock.instant()));
+  }
+
+  @Test
+  void waitsForAnotherInstancesInFlightCallsWhenTheStoreSharesThem() throws Exception {
+    TenantBudgets busy = replica(store, Duration.ofMinutes(4));
+    TenantBudgets idle = replica(store, Duration.ofMinutes(4));
+    // Another replica has three calls in flight holding 900 of 1000 tokens; this one has none.
+    BudgetDecision.Granted a = grant(busy.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    BudgetDecision.Granted b = grant(busy.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    grant(busy.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    assertThat(idle.inFlight()).isZero();
+    assertThat(store.inFlight(acmeToday())).contains(new BudgetUsage(900, 3 * 1800, 3));
+
+    try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      Future<BudgetDecision> fromIdle =
+          pool.submit(() -> idle.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+      Thread.sleep(150);
+      assertThat(fromIdle).isNotDone();
+
+      // The other replica's calls settle to 120 tokens each: 540 used, so the call fits.
+      busy.settle(a, new TokenUsage(100, 20));
+      busy.settle(b, new TokenUsage(100, 20));
+      assertThat(fromIdle.get(5, TimeUnit.SECONDS)).isInstanceOf(BudgetDecision.Granted.class);
+    }
+    assertThat(idle.inFlight()).isEqualTo(1);
+    assertThat(store.inFlight(acmeToday()).orElseThrow().calls()).isEqualTo(2);
+    assertThat(store.usage(acmeToday()).tokens()).isEqualTo(120 + 120 + 300 + 300);
+  }
+
+  @Test
+  void anotherInstancesCallsCountAsSpendWhenTheStoreDoesNotShareThem() {
+    CountersOnly counters = new CountersOnly();
+    TenantBudgets busy = replica(counters, Duration.ofMinutes(4));
+    TenantBudgets idle = replica(counters, Duration.ofMinutes(4));
+    for (int i = 0; i < 3; i++) {
+      grant(busy.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    }
+
+    long start = System.nanoTime();
+    BudgetDecision decision = idle.reserve("p", "acme", "big", new TokenUsage(100, 200));
+
+    // Nothing this replica could wait for: denied at once, as before reservations were shared.
+    assertThat(decision).isInstanceOf(BudgetDecision.Denied.class);
+    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+  }
+
+  @Test
+  void reservationsOfAnInstanceThatDiedStopHoldingOthersUpAfterTheirTtl() {
+    InMemoryBudgetStore shared = new InMemoryBudgetStore(clock);
+    TenantBudgets died = replica(shared, Duration.ofMinutes(1));
+    for (int i = 0; i < 3; i++) {
+      grant(died.reserve("p", "acme", "big", new TokenUsage(100, 200))); // never settled
+    }
+    TenantBudgets alive = replica(shared, Duration.ofMinutes(1));
+    clock.advance(Duration.ofMinutes(2));
+
+    long start = System.nanoTime();
+    BudgetDecision decision = alive.reserve("p", "acme", "big", new TokenUsage(100, 200));
+
+    assertThat(decision).isInstanceOf(BudgetDecision.Denied.class);
+    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+    // Their worst-case charges stay: the calls may have been made and paid for.
+    assertThat(alive.usage("p", "acme").tokens()).isEqualTo(900);
+    assertThat(shared.inFlight(acmeToday())).contains(BudgetUsage.ZERO);
+  }
+
+  @Test
+  void refundEndsTheReservationInTheStore() {
+    TenantBudgets budgets = waiting(new BudgetLimit(1000, -1), Duration.ofSeconds(1));
+    BudgetDecision.Granted g = grant(budgets.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    assertThat(g.reservation()).isNotNull();
+
+    budgets.refund(g);
+
+    assertThat(store.inFlight(acmeToday())).contains(BudgetUsage.ZERO);
+    assertThat(store.usage(acmeToday())).isEqualTo(BudgetUsage.ZERO);
+  }
+
+  @Test
+  void rejectsANonPositiveReservationTtl() {
+    assertThatThrownBy(() -> replica(store, Duration.ZERO))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("reservationTtl");
+  }
+
   /**
    * 16 workers (the default {@code max-in-flight}) drain a backlog of 300 records of one tenant
    * with a 20,000-token cap. Each call reserves 612 tokens (100 prompt + a 512 output cap) and
@@ -314,5 +434,72 @@ class TenantBudgetsTest {
     assertThat(budgets.inFlight()).isZero();
     return new Simulation(
         granted.get(), deferred.get(), budgets.usage("p", "acme").tokens(), millis);
+  }
+
+  /**
+   * The same backlog drained by two replicas sharing one store: one runs 15 workers, the other 1
+   * (its partitions are quieter). The quiet replica often has nothing of its own in flight when it
+   * asks, so without shared reservations it is denied whenever the busy replica's calls hold the
+   * budget, and its records are deferred while the tenant still has room.
+   */
+  @Test
+  void otherInstancesInFlightCallsNoLongerDeferRecordsThatFit() throws Exception {
+    Simulation countersOnly = simulateReplicas(new CountersOnly());
+    Simulation shared = simulateReplicas(new InMemoryBudgetStore());
+    System.out.println("budget-replicas: reservations not shared " + countersOnly);
+    System.out.println("budget-replicas: reservations shared " + shared);
+
+    assertThat(shared.granted()).isEqualTo(122);
+    assertThat(shared.tokens()).isEqualTo(122 * 160);
+    assertThat(countersOnly.granted()).isLessThanOrEqualTo(shared.granted());
+    assertThat(countersOnly.tokens()).isLessThanOrEqualTo(20_000);
+  }
+
+  private Simulation simulateReplicas(BudgetStore shared) throws Exception {
+    TenantBudgets[] replicas = new TenantBudgets[2];
+    for (int i = 0; i < replicas.length; i++) {
+      replicas[i] =
+          new TenantBudgets(
+              shared,
+              new PriceTable(Map.of()),
+              BudgetPeriod.DAILY,
+              new BudgetLimit(20_000, -1),
+              Map.of(),
+              clock,
+              Duration.ofSeconds(10),
+              Duration.ofMinutes(4));
+    }
+    AtomicInteger next = new AtomicInteger();
+    AtomicInteger granted = new AtomicInteger();
+    AtomicInteger deferred = new AtomicInteger();
+    long start = System.nanoTime();
+    try (ExecutorService pool = Executors.newFixedThreadPool(16)) {
+      List<Future<?>> workers = new ArrayList<>();
+      for (int w = 0; w < 16; w++) {
+        TenantBudgets budgets = replicas[w == 0 ? 1 : 0];
+        workers.add(
+            pool.submit(
+                () -> {
+                  while (next.getAndIncrement() < 300) {
+                    BudgetDecision d = budgets.reserve("p", "acme", "m", new TokenUsage(100, 512));
+                    if (d instanceof BudgetDecision.Granted g) {
+                      granted.incrementAndGet();
+                      Thread.sleep(20); // the provider call
+                      budgets.settle(g, new TokenUsage(100, 60));
+                    } else {
+                      deferred.incrementAndGet();
+                    }
+                  }
+                  return null;
+                }));
+      }
+      for (Future<?> f : workers) {
+        f.get(60, TimeUnit.SECONDS);
+      }
+    }
+    long millis = (System.nanoTime() - start) / 1_000_000;
+    assertThat(replicas[0].inFlight() + replicas[1].inFlight()).isZero();
+    return new Simulation(
+        granted.get(), deferred.get(), replicas[0].usage("p", "acme").tokens(), millis);
   }
 }

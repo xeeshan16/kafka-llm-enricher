@@ -1,6 +1,7 @@
 package io.github.xeeshan16.enricher.cost;
 
 import java.time.Instant;
+import java.util.UUID;
 
 /** The answer to a budget reservation. */
 public sealed interface BudgetDecision {
@@ -12,9 +13,17 @@ public sealed interface BudgetDecision {
    * @param model the model the reservation was priced for
    * @param tokens tokens reserved
    * @param costMicros micro-USD reserved
+   * @param reservation identifies the reservation in the {@link BudgetStore}; {@code null} for a
+   *     grant that was not recorded as one
    */
-  record Granted(BudgetKey key, String model, long tokens, long costMicros)
-      implements BudgetDecision {}
+  record Granted(BudgetKey key, String model, long tokens, long costMicros, UUID reservation)
+      implements BudgetDecision {
+
+    /** A grant that was not recorded as a reservation in the store. */
+    public Granted(BudgetKey key, String model, long tokens, long costMicros) {
+      this(key, model, tokens, costMicros, null);
+    }
+  }
 
   /**
    * The estimate does not fit.

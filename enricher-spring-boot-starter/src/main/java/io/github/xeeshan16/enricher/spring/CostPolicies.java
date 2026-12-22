@@ -10,6 +10,7 @@ import io.github.xeeshan16.enricher.cost.TenantBudgets;
 import io.github.xeeshan16.enricher.cost.TenantResolver;
 import java.math.BigDecimal;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -45,10 +46,13 @@ public final class CostPolicies {
   static CostPolicies from(
       EnricherProperties properties, BudgetStore store, PriceTable prices, Clock clock) {
     Map<String, CostPolicy> policies = new HashMap<>();
+    // A reservation lives while its worker holds the record's ledger lease, so other instances
+    // stop treating it as in flight once that lease could have been taken over.
+    Duration reservationTtl = properties.ledger().leaseTtl();
     for (Map.Entry<String, EnricherProperties.Pipeline> entry : properties.pipelines().entrySet()) {
       String name = entry.getKey();
       try {
-        policies.put(name, build(name, entry.getValue(), store, prices, clock));
+        policies.put(name, build(name, entry.getValue(), store, prices, clock, reservationTtl));
       } catch (RuntimeException e) {
         throw new IllegalStateException(
             "invalid pipeline 'enricher.pipelines." + name + "': " + e.getMessage(), e);
@@ -79,7 +83,8 @@ public final class CostPolicies {
       EnricherProperties.Pipeline p,
       BudgetStore store,
       PriceTable prices,
-      Clock clock) {
+      Clock clock,
+      Duration reservationTtl) {
     List<SkipRule> rules = new ArrayList<>();
     p.skip()
         .forEach((rule, expression) -> rules.add(SpelRecordExpressions.skipRule(rule, expression)));
@@ -115,7 +120,14 @@ public final class CostPolicies {
     }
     TenantBudgets budgets =
         new TenantBudgets(
-            store, prices, b.period(), defaults, perTenant, clock, b.contentionWait());
+            store,
+            prices,
+            b.period(),
+            defaults,
+            perTenant,
+            clock,
+            b.contentionWait(),
+            reservationTtl);
     return new CostPolicy(
         rules, tenants, budgets, b.onExceeded(), b.fallbackModel(), b.afterDowngrade());
   }
