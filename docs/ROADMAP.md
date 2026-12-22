@@ -28,9 +28,8 @@ by existing tests to copy from. Open a pull request against `dev` (see
   the worst effect of over-reserving without giving up the hard cap; a smaller reservation would
   still let a tenant use its last few calls, but needs a bound on how far concurrent calls may
   cross the cap.
-- **Reservations visible across replicas**: `reserved_tokens` and `reserved_cost_micros` columns
-  in `enricher_budget_usage`, with an expiry for reservations of workers that died, so every
-  replica can tell contention from exhaustion (today only its own in-flight calls are waited for).
+- **Wake waiters on other replicas with LISTEN/NOTIFY** instead of polling the reservation table
+  while a record waits on another replica's calls (ADR 0008 explains why polling came first).
 - **A metric for budget waits**: a timer for `contention-wait` waits tagged with pipeline and
   outcome (granted or denied), next to `enricher.deferred`. **good first issue**
 
@@ -66,6 +65,11 @@ by existing tests to copy from. Open a pull request against `dev` (see
 
 ## Done since v0.1.0
 
+- **Reservations visible across replicas** (unreleased): every paid call is a row in
+  `enricher_budget_reservations`, written and deleted in the statements of its charge and settle,
+  so a replica waits for the in-flight calls of every replica instead of only its own; expiry with
+  the ledger lease makes a dead worker's charge count as spend
+  ([ADR 0008](adr/0008-share-in-flight-reservations-across-replicas.md)).
 - **Contention is not exhaustion** (unreleased): a record that does not fit only because this
   instance's own in-flight calls hold their worst-case reservations waits for one to settle
   (`budget.contention-wait`, 5 s) instead of being deferred until the window resets

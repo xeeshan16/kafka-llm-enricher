@@ -25,6 +25,18 @@ All notable changes to this project are documented here. The format follows
   instead of being deferred, skipped or downgraded at once. The store still decides every grant.
   See ADR 0007.
 - `TenantBudgets.inFlight()`: calls reserved by this instance and not yet settled or refunded.
+- Budget reservations shared between replicas: `BudgetStore.tryReserve`, `settleReservation` and
+  `inFlight`, as default methods that track nothing, so custom stores keep compiling and keep the
+  previous behaviour. Implemented by the in-memory store and by PostgreSQL, where migration V4
+  adds `enricher_budget_reservations` (one row per call in flight, written with its charge and
+  deleted with its settle in the same statements, removed with its window by retention). A record
+  now also waits for the in-flight calls of other replicas, polling the store from 20 ms to 250 ms
+  while it does. Reservations expire after `enricher.ledger.lease-ttl`; a dead worker's charge then
+  counts as spend. See ADR 0008.
+- `TenantBudgets` constructor taking a `reservationTtl` (default 4 min) and
+  `TenantBudgets.reservationTtl()`; `InMemoryBudgetStore(Clock)`.
+- `BudgetDecision.Granted.reservation()`: the reservation id of a grant; the four-argument
+  constructor still exists and creates a grant without one.
 
 ### Changed
 - Pipelines with a budget now wait up to 5 s for their own in-flight calls before applying the
@@ -32,6 +44,11 @@ All notable changes to this project are documented here. The format follows
   were granted before the rest of the backlog was deferred (117 on PostgreSQL); now all 122 are.
   Set `budget.contention-wait=0` for the old behaviour.
   Startup counts the wait in the worst-case ledger lease.
+- With several replicas on PostgreSQL, a replica with nothing of its own in flight no longer
+  defers a record that fits while other replicas' calls hold the budget. In a two-replica
+  simulation (15 and 1 workers, 122 calls fit), 98 to 122 calls were granted before (median 117.5
+  over 10 local runs); now all 122 are. Each paid call writes and deletes one reservation row, and a
+  refused charge costs one more indexed query.
 - `PostgresResultLedger.purgeCompletedBefore` deletes in batches (`batch-size`, default 1,000) with
   `FOR UPDATE SKIP LOCKED` instead of one statement, so a large backlog never holds locks for long
   and does not wait on rows that workers are using.

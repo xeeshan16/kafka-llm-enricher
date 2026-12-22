@@ -254,3 +254,32 @@
 
 - Reservations held by other replicas are not visible to an instance, so with several replicas on one tenant some early deferrals remain. Store-level reservation columns would fix that and are on the roadmap.
 - The PostgreSQL result above was the first run at 250 ms; the 20 ms version was not kept because it did not exercise the case.
+
+## Maintenance (2026-12-22): reservations visible across replicas
+
+**Why:** ADR 0007 let a record wait when only in-flight calls held its tenant's budget, but it only knew the calls of its own instance. On a shared PostgreSQL store, other replicas' reservations looked like spend, so a replica with nothing of its own in flight (one whose partitions carry fewer of the tenant's records, say) deferred records until the window reset while the tenant still had room. The ROADMAP listed store-level reservations as the follow-up, and the README listed the gap as a limitation.
+
+**Built**
+
+- `BudgetStore`: `tryReserve(key, id, tokens, cost, limit, ttl)`, `settleReservation(key, id, tokens, cost, calls)` and `inFlight(key)`, as default methods that track nothing (custom stores keep compiling and keep the ADR 0007 behaviour).
+- PostgreSQL: migration V4 adds `enricher_budget_reservations` (one row per call in flight, foreign key to the window's counter row with `ON DELETE CASCADE`, index on the window and expiry). `tryReserve` is one statement, a data-modifying CTE that inserts the reservation only from the row the conditional charge returns; `settleReservation` deletes the row and settles in one statement; `inFlight` sums unexpired rows by the database clock.
+- In-memory store: tracks reservations too, with an injectable clock, so `TenantBudgets` instances sharing one store behave like replicas.
+- `TenantBudgets`: every grant is a reservation with an id (`BudgetDecision.Granted.reservation()`). A refused charge asks the store what every instance has in flight; if only those calls stand in the way it waits, woken at once by its own releases and polling the store from 20 ms to 250 ms while other replicas' calls are involved, for at most `contention-wait`. Reservations expire after `reservationTtl`, set by the starter to `enricher.ledger.lease-ttl`; an expired reservation's charge stays and counts as spend.
+- Tests: 5 in `TenantBudgetsTest` (waits for another instance's calls and is granted when they settle; denied at once when the store does not share reservations; a dead instance's reservations stop holding others up after their ttl; refund ends the reservation; ttl validation) plus the two-replica simulation; 6 in the new `InMemoryBudgetStoreTest`; 6 in `PostgresBudgetStoreIT` (seen by another store instance until settled, a refused reservation records nothing, expiry by the database clock, settling without a difference, cascade on window purge, the two-replica simulation on PostgreSQL); 2 assertions in `EnricherAutoConfigurationTest` for the ttl wiring.
+- Docs: [ADR 0008](adr/0008-share-in-flight-reservations-across-replicas.md), README (how it works, design trade-off, configuration rows, measured table, limitation), CHANGELOG, ROADMAP (item moved to done; LISTEN/NOTIFY wake-ups added as a follow-up).
+
+**Measured** (two replicas sharing one store, 15 and 1 workers, 300 records, 20,000-token cap, 612 tokens reserved and 160 used per call, at most 122 calls fit, `contention-wait: 10s`, simulated calls)
+
+- Locally, in memory, 10 runs each: 20 ms calls, 98 to 122 granted without shared reservations (median 117.5) vs 122 in every run with them; 250 ms calls, 88 to 122 (median 120.5) vs 122 in every run.
+- CI run [51065072089](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/51065072089) for `188d398`: in memory 119 vs 122 granted; PostgreSQL 122 vs 122. The single PostgreSQL run did not hit the timing that loses records in the "not shared" arm, so it confirms the database path (all 122 granted, never over the cap), not the size of the gain.
+- The ADR 0007 simulations are unchanged in shape: 79 vs 122 in memory, 113 vs 122 on PostgreSQL in this run (117 in the run the README table quotes).
+
+**Verified**
+
+- Locally: the budget classes and the two core test classes compiled with `javac` and ran under a small stand-in for JUnit and AssertJ (all new tests passed; one existing test used a string assertion the stand-in does not support). The new SQL ran against a local PostgreSQL 16 through `psql`, plus a 16-thread `psycopg` stress run of the exact statements from `PostgresBudgetStore` (never over the cap, no reservation left behind). `google-java-format` 1.35.0 applied. Maven Central is not reachable from the build workspace, so nothing ran under Maven locally.
+- In CI on `dev`: all jobs of run [51065072089](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/51065072089) green on the first push, including Error Prone, every unit and Testcontainers test (`PostgresBudgetStoreIT` 13 tests, `TenantBudgetsTest` 20, `InMemoryBudgetStoreTest` 6, `EnricherAutoConfigurationTest` 32), the Ollama eval and the clean-clone quick start.
+
+**Notes**
+
+- Polling is bounded: only while a record waits on another replica's calls, at most 4 queries a second per waiting worker after the first few, and never past `contention-wait`.
+- Each paid call on PostgreSQL now writes and deletes one reservation row inside statements it already ran; a refused charge costs one more indexed query.
