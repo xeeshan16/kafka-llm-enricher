@@ -5,11 +5,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.xeeshan16.enricher.MutableClock;
 import io.github.xeeshan16.enricher.llm.TokenUsage;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -506,5 +510,172 @@ class TenantBudgetsTest {
     assertThat(replicas[0].inFlight() + replicas[1].inFlight()).isZero();
     return new Simulation(
         granted.get(), deferred.get(), replicas[0].usage("p", "acme").tokens(), millis);
+  }
+
+  /**
+   * A shared in-memory store whose release feed the test drives by hand: notices are published only
+   * when the test says so, {@link #live} can be switched off, and every query is counted, so a test
+   * can see when a waiter asks the store again.
+   */
+  private static final class HandFedStore implements BudgetStore {
+    final InMemoryBudgetStore inner;
+    final ReleaseListeners listeners = new ReleaseListeners();
+    final AtomicInteger reserveAttempts = new AtomicInteger();
+    volatile boolean live = true;
+    final BudgetReleaseFeed feed =
+        new BudgetReleaseFeed() {
+          @Override
+          public String tokenOf(BudgetKey key) {
+            return key.tenant();
+          }
+
+          @Override
+          public Subscription subscribe(Listener listener) {
+            return listeners.add(listener);
+          }
+
+          @Override
+          public boolean live() {
+            return live;
+          }
+        };
+
+    HandFedStore(Clock clock) {
+      inner = new InMemoryBudgetStore(clock, false);
+    }
+
+    @Override
+    public boolean tryCharge(BudgetKey key, long tokens, long costMicros, BudgetLimit limit) {
+      return inner.tryCharge(key, tokens, costMicros, limit);
+    }
+
+    @Override
+    public boolean tryReserve(
+        BudgetKey key, UUID id, long t, long c, BudgetLimit limit, Duration ttl) {
+      reserveAttempts.incrementAndGet();
+      return inner.tryReserve(key, id, t, c, limit, ttl);
+    }
+
+    @Override
+    public void settleReservation(BudgetKey key, UUID id, long t, long c, long n) {
+      inner.settleReservation(key, id, t, c, n);
+    }
+
+    @Override
+    public Optional<BudgetUsage> inFlight(BudgetKey key) {
+      return inner.inFlight(key);
+    }
+
+    @Override
+    public Optional<BudgetReleaseFeed> releaseFeed() {
+      return Optional.of(feed);
+    }
+
+    @Override
+    public void adjust(BudgetKey key, long tokens, long costMicros, long calls) {
+      inner.adjust(key, tokens, costMicros, calls);
+    }
+
+    @Override
+    public BudgetUsage usage(BudgetKey key) {
+      return inner.usage(key);
+    }
+  }
+
+  @Test
+  void aNoticeForItsKeyWakesAWaiterAndOthersDoNot() throws Exception {
+    HandFedStore shared = new HandFedStore(clock);
+    TenantBudgets busy = replica(shared, Duration.ofMinutes(4));
+    TenantBudgets idle = replica(shared, Duration.ofMinutes(4));
+    BudgetDecision.Granted held = grant(busy.reserve("p", "acme", "big", new TokenUsage(100, 800)));
+    assertThat(shared.listeners.isEmpty()).isTrue(); // nobody waited yet: nothing subscribed
+
+    try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      Future<BudgetDecision> waiting =
+          pool.submit(() -> idle.reserve("p", "acme", "big", new TokenUsage(100, 800)));
+      Thread.sleep(150);
+      assertThat(waiting).isNotDone();
+      assertThat(shared.listeners.isEmpty()).isFalse();
+      // Refused once, watched, refused again; then it sleeps until its safety poll.
+      int asked = shared.reserveAttempts.get();
+      assertThat(asked).isEqualTo(3);
+
+      shared.listeners.publish("globex"); // another tenant's release
+      Thread.sleep(150);
+      assertThat(shared.reserveAttempts.get()).isEqualTo(asked);
+
+      shared.listeners.publish("acme"); // freed nothing yet: it asks once and waits again
+      Thread.sleep(150);
+      assertThat(shared.reserveAttempts.get()).isEqualTo(asked + 1);
+      assertThat(waiting).isNotDone();
+
+      // The settle on the other replica is only seen through the notice that follows it.
+      shared.settleReservation(
+          held.key(), held.reservation(), 100 - held.tokens(), -held.costMicros(), 0);
+      long noticeAt = System.nanoTime();
+      shared.listeners.publish("acme");
+      BudgetDecision decision = waiting.get(5, TimeUnit.SECONDS);
+      assertThat(decision).isInstanceOf(BudgetDecision.Granted.class);
+      assertThat(Duration.ofNanos(System.nanoTime() - noticeAt))
+          .isLessThan(Duration.ofMillis(TenantBudgets.FEED_SAFETY_POLL_MILLIS / 2));
+    }
+  }
+
+  @Test
+  void aWaiterWithALiveFeedStillAsksAtItsSafetyPoll() throws Exception {
+    HandFedStore shared = new HandFedStore(clock);
+    TenantBudgets busy = replica(shared, Duration.ofMinutes(4));
+    TenantBudgets idle = replica(shared, Duration.ofMinutes(4));
+    BudgetDecision.Granted held = grant(busy.reserve("p", "acme", "big", new TokenUsage(100, 800)));
+
+    try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      Future<BudgetDecision> waiting =
+          pool.submit(() -> idle.reserve("p", "acme", "big", new TokenUsage(100, 800)));
+      Thread.sleep(150);
+      // A release whose notice is lost.
+      shared.settleReservation(
+          held.key(), held.reservation(), 100 - held.tokens(), -held.costMicros(), 0);
+      BudgetDecision decision = waiting.get(5, TimeUnit.SECONDS);
+      assertThat(decision).isInstanceOf(BudgetDecision.Granted.class);
+      assertThat(decision.waited())
+          .isGreaterThanOrEqualTo(Duration.ofMillis(TenantBudgets.FEED_SAFETY_POLL_MILLIS));
+    }
+  }
+
+  @Test
+  void whileTheFeedIsDownAWaiterPolls() throws Exception {
+    HandFedStore shared = new HandFedStore(clock);
+    shared.live = false;
+    TenantBudgets busy = replica(shared, Duration.ofMinutes(4));
+    TenantBudgets idle = replica(shared, Duration.ofMinutes(4));
+    grant(busy.reserve("p", "acme", "big", new TokenUsage(100, 800)));
+
+    try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      Future<BudgetDecision> waiting =
+          pool.submit(() -> idle.reserve("p", "acme", "big", new TokenUsage(100, 800)));
+      Thread.sleep(700);
+      // Polls at 20, 40, 80, 160 and 250 ms after the first two attempts: well above the one
+      // attempt a live feed would make in that time.
+      assertThat(shared.reserveAttempts.get()).isGreaterThanOrEqualTo(6);
+      assertThat(waiting).isNotDone();
+      waiting.cancel(true);
+    }
+  }
+
+  @Test
+  void anInMemoryStoreSharedByReplicasAnnouncesItsReleases() throws Exception {
+    InMemoryBudgetStore shared = new InMemoryBudgetStore(clock);
+    BudgetReleaseFeed feed = shared.releaseFeed().orElseThrow();
+    List<String> tokens = new CopyOnWriteArrayList<>();
+    feed.subscribe(tokens::add);
+    TenantBudgets one = replica(shared, Duration.ofMinutes(4));
+
+    BudgetDecision.Granted g = grant(one.reserve("p", "acme", "big", new TokenUsage(100, 200)));
+    assertThat(tokens).isEmpty();
+    one.settle(g, new TokenUsage(100, 20));
+
+    assertThat(feed.live()).isTrue();
+    assertThat(tokens).containsExactly(feed.tokenOf(acmeToday()));
+    assertThat(new InMemoryBudgetStore(clock, false).releaseFeed()).isEmpty();
   }
 }

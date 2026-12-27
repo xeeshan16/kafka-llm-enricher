@@ -2,6 +2,7 @@ package io.github.xeeshan16.enricher.ledger.postgres;
 
 import io.github.xeeshan16.enricher.cost.BudgetKey;
 import io.github.xeeshan16.enricher.cost.BudgetLimit;
+import io.github.xeeshan16.enricher.cost.BudgetReleaseFeed;
 import io.github.xeeshan16.enricher.cost.BudgetStore;
 import io.github.xeeshan16.enricher.cost.BudgetUsage;
 import java.sql.Connection;
@@ -32,10 +33,15 @@ import javax.sql.DataSource;
  * reservation without its charge. {@link #inFlight} sums the rows of a window that have not
  * expired; expiry is judged by the database clock, so instances with skewed clocks agree.
  *
+ * <p>With release notifications on (the default), the statements that end a reservation also send
+ * {@code NOTIFY} on {@value PostgresReleaseFeed#CHANNEL}, and {@link #releaseFeed} listens for
+ * them, so a record waiting on another replica's calls is woken when they settle instead of polling
+ * {@link #inFlight}. {@link #close} stops the listener.
+ *
  * <p>Uses the tables created by {@link LedgerSchema#migrate} ({@code V2__tenant_budget_usage.sql},
  * {@code V4__budget_reservations.sql}).
  */
-public final class PostgresBudgetStore implements BudgetStore {
+public final class PostgresBudgetStore implements BudgetStore, AutoCloseable {
 
   private static final String TRY_CHARGE =
       """
@@ -87,6 +93,34 @@ public final class PostgresBudgetStore implements BudgetStore {
   private static final String END_RESERVATION =
       "DELETE FROM enricher_budget_reservations WHERE id = ?";
 
+  // The same two statements, announcing the release on PostgresReleaseFeed.CHANNEL in the statement
+  // that makes it. pg_notify runs once per statement; the CTEs run whether or not the final SELECT
+  // reads them.
+  private static final String SETTLE_RESERVATION_NOTIFY =
+      """
+      WITH ended AS (
+          DELETE FROM enricher_budget_reservations WHERE id = ?
+      ), settled AS (
+          INSERT INTO enricher_budget_usage AS u (pipeline, tenant, period_start, tokens, cost_micros, calls)
+          VALUES (?, ?, ?, GREATEST(0, ?), GREATEST(0, ?), GREATEST(0, ?))
+          ON CONFLICT (pipeline, tenant, period_start) DO UPDATE
+              SET tokens = GREATEST(0, u.tokens + ?),
+                  cost_micros = GREATEST(0, u.cost_micros + ?),
+                  calls = GREATEST(0, u.calls + ?),
+                  updated_at = clock_timestamp()
+      )
+      SELECT pg_notify('enricher_budget_released', ?)
+      """;
+
+  // Only a reservation that still existed is announced.
+  private static final String END_RESERVATION_NOTIFY =
+      """
+      WITH ended AS (
+          DELETE FROM enricher_budget_reservations WHERE id = ? RETURNING 1
+      )
+      SELECT pg_notify('enricher_budget_released', ?) FROM ended
+      """;
+
   private static final String IN_FLIGHT =
       """
       SELECT coalesce(sum(tokens), 0), coalesce(sum(cost_micros), 0), count(*)
@@ -114,9 +148,21 @@ public final class PostgresBudgetStore implements BudgetStore {
   private static final String PURGE = "DELETE FROM enricher_budget_usage WHERE period_start < ?";
 
   private final DataSource dataSource;
+  private final PostgresReleaseFeed feed;
 
+  /** A store that announces releases and listens for them. */
   public PostgresBudgetStore(DataSource dataSource) {
+    this(dataSource, true);
+  }
+
+  /**
+   * @param releaseNotifications whether to announce ended reservations with {@code NOTIFY} and
+   *     offer a {@link #releaseFeed}; turn it off where sessions cannot {@code LISTEN} (PgBouncer
+   *     in transaction pooling mode), and waiting records poll instead
+   */
+  public PostgresBudgetStore(DataSource dataSource, boolean releaseNotifications) {
     this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
+    this.feed = releaseNotifications ? new PostgresReleaseFeed(dataSource) : null;
   }
 
   @Override
@@ -168,21 +214,31 @@ public final class PostgresBudgetStore implements BudgetStore {
   @Override
   public void settleReservation(BudgetKey key, UUID id, long tokens, long costMicros, long calls) {
     boolean adjust = tokens != 0 || costMicros != 0 || calls != 0;
+    String sql;
+    if (feed == null) {
+      sql = adjust ? SETTLE_RESERVATION : END_RESERVATION;
+    } else {
+      sql = adjust ? SETTLE_RESERVATION_NOTIFY : END_RESERVATION_NOTIFY;
+    }
     try (Connection c = connection();
-        PreparedStatement ps = c.prepareStatement(adjust ? SETTLE_RESERVATION : END_RESERVATION)) {
-      ps.setObject(1, id);
+        PreparedStatement ps = c.prepareStatement(sql)) {
+      int i = 1;
+      ps.setObject(i++, id);
       if (adjust) {
-        ps.setString(2, key.pipeline());
-        ps.setString(3, key.tenant());
-        ps.setTimestamp(4, Timestamp.from(key.periodStart()));
-        ps.setLong(5, tokens);
-        ps.setLong(6, costMicros);
-        ps.setLong(7, calls);
-        ps.setLong(8, tokens);
-        ps.setLong(9, costMicros);
-        ps.setLong(10, calls);
+        ps.setString(i++, key.pipeline());
+        ps.setString(i++, key.tenant());
+        ps.setTimestamp(i++, Timestamp.from(key.periodStart()));
+        ps.setLong(i++, tokens);
+        ps.setLong(i++, costMicros);
+        ps.setLong(i++, calls);
+        ps.setLong(i++, tokens);
+        ps.setLong(i++, costMicros);
+        ps.setLong(i++, calls);
       }
-      ps.executeUpdate();
+      if (feed != null) {
+        ps.setString(i, feed.tokenOf(key));
+      }
+      ps.execute();
     } catch (SQLException e) {
       throw new LedgerStoreException("cannot settle budget reservation " + id + " of " + key, e);
     }
@@ -199,6 +255,20 @@ public final class PostgresBudgetStore implements BudgetStore {
       }
     } catch (SQLException e) {
       throw new LedgerStoreException("cannot read in-flight reservations of " + key, e);
+    }
+  }
+
+  /** Notices of releases from every instance, unless release notifications are off. */
+  @Override
+  public Optional<BudgetReleaseFeed> releaseFeed() {
+    return Optional.ofNullable(feed);
+  }
+
+  /** Stops listening for releases; the store keeps working, and waiting records poll. */
+  @Override
+  public void close() {
+    if (feed != null) {
+      feed.close();
     }
   }
 

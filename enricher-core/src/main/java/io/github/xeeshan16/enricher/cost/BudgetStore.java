@@ -74,6 +74,15 @@ public interface BudgetStore {
     return Optional.empty();
   }
 
+  /**
+   * Notices of reservations ended by other instances sharing this store, so a waiting caller need
+   * not poll {@link #inFlight}; empty when the store sends none (the default), and then callers
+   * poll.
+   */
+  default Optional<BudgetReleaseFeed> releaseFeed() {
+    return Optional.empty();
+  }
+
   /** Current counters of {@code key}; {@link BudgetUsage#ZERO} when nothing was charged. */
   BudgetUsage usage(BudgetKey key);
 

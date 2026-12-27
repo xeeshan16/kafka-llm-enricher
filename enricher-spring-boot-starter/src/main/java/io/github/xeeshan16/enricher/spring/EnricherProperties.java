@@ -65,7 +65,7 @@ public record EnricherProperties(
             : rateLimit;
     pricing =
         pricing == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(pricing));
-    budgets = budgets == null ? new Budgets(BudgetStoreKind.AUTO) : budgets;
+    budgets = budgets == null ? new Budgets(BudgetStoreKind.AUTO, true) : budgets;
     engine =
         engine == null
             ? new Engine(Duration.ofMillis(100), Duration.ofSeconds(10), Duration.ofSeconds(30))
@@ -308,8 +308,14 @@ public record EnricherProperties(
    * Tenant budget storage, shared by every pipeline with a {@code budget} block.
    *
    * @param store where counters are kept
+   * @param releaseNotifications on PostgreSQL, announce ended reservations with {@code NOTIFY} and
+   *     listen for them on one connection, so a record waiting on another replica's calls is woken
+   *     when they settle instead of polling; turn off behind PgBouncer in transaction pooling mode,
+   *     where {@code LISTEN} receives nothing
    */
-  public record Budgets(@DefaultValue("auto") BudgetStoreKind store) {}
+  public record Budgets(
+      @DefaultValue("auto") BudgetStoreKind store,
+      @DefaultValue("true") boolean releaseNotifications) {}
 
   /**
    * A pipeline's per-tenant budget. Caps of {@code -1} (or left out) mean no cap on that dimension.

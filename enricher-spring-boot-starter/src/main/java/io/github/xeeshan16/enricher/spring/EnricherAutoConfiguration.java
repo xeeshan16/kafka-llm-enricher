@@ -184,11 +184,13 @@ public class EnricherAutoConfiguration {
             "enricher.budgets.store=postgres needs the enricher-ledger-postgres module and a single"
                 + " DataSource");
       }
+      boolean notify = properties.budgets().releaseNotifications();
       if (budgeted) {
-        log.info("tenant budgets: postgres");
+        log.info(
+            "tenant budgets: postgres (release notifications {})", notify ? "on" : "off, polling");
       }
       return PostgresLedgerSupport.createBudgetStore(
-          dataSource, budgeted && properties.ledger().initializeSchema());
+          dataSource, budgeted && properties.ledger().initializeSchema(), notify);
     }
     if (budgeted) {
       log.info(

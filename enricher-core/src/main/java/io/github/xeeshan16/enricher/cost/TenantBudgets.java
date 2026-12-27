@@ -36,12 +36,14 @@ import org.slf4j.LoggerFactory;
  * <p><b>Other instances.</b> Every grant is recorded in the store as a reservation that expires
  * after {@code reservationTtl}. When the store tracks reservations ({@link BudgetStore#inFlight} is
  * not empty, as on PostgreSQL), the in-flight calls of every instance sharing it count as
- * contention, not only this one's. This instance hears of its own releases at once; for those of
- * other instances it asks the store again with a backoff from {@value #MIN_POLL_MILLIS} ms to
- * {@value #MAX_POLL_MILLIS} ms, only while their calls are what stands in the way. A reservation
- * whose ttl passed (its worker died) counts as spend, so a dead worker never makes anyone wait.
- * With a store that does not track reservations, only this instance's in-flight calls are known and
- * those of other instances are treated like spend.
+ * contention, not only this one's. This instance hears of its own releases at once. Those of other
+ * instances arrive as notices when the store has a live {@link BudgetStore#releaseFeed} (LISTEN and
+ * NOTIFY on PostgreSQL), and the waiter then asks the store again only every {@value
+ * #FEED_SAFETY_POLL_MILLIS} ms in case a notice is lost; without one it asks with a backoff from
+ * {@value #MIN_POLL_MILLIS} ms to {@value #MAX_POLL_MILLIS} ms, only while their calls are what
+ * stands in the way. A reservation whose ttl passed (its worker died) counts as spend, so a dead
+ * worker never makes anyone wait. With a store that does not track reservations, only this
+ * instance's in-flight calls are known and those of other instances are treated like spend.
  *
  * <p>A call whose answer later fails validation still costs money and stays charged; only a call
  * that produced no answer at all (a provider error, a timeout) is refunded.
@@ -56,6 +58,13 @@ public final class TenantBudgets implements BudgetGuard {
   static final long MIN_POLL_MILLIS = 20;
   static final long MAX_POLL_MILLIS = 250;
 
+  /**
+   * How often a record waiting on other instances' calls still asks the store while the release
+   * feed is live: notices wake it at once, this only catches a lost notice or an expired
+   * reservation.
+   */
+  static final long FEED_SAFETY_POLL_MILLIS = 1000;
+
   private final BudgetStore store;
   private final PriceTable prices;
   private final BudgetPeriod period;
@@ -69,9 +78,18 @@ public final class TenantBudgets implements BudgetGuard {
   private final Condition released = lock.newCondition();
   // Reservations granted by this instance and not yet settled or refunded, per window key.
   private final Map<BudgetKey, Outstanding> outstanding = new HashMap<>();
-  // Bumped on every settle and refund, so a waiter cannot miss one that lands between its
-  // refused charge and its wait.
+  // Bumped on every settle and refund, so a waiter cannot miss one that lands between its refused
+  // charge and its wait.
   private long releases;
+  // Bumped on every notice from the store's release feed for a key someone here waits on. Only
+  // waiters held up by other instances' calls wake for these: those held up only by this
+  // instance's calls hear of every release they care about through releases, and the notice of
+  // one of our own releases (sent too) would only make them ask the store again for nothing.
+  private long notices;
+  // Feed tokens of the keys records wait on, with how many records wait on each.
+  private final Map<String, Integer> watching = new HashMap<>();
+  private final BudgetReleaseFeed feed;
+  private BudgetReleaseFeed.Subscription subscription; // guarded by lock; null until first wait
 
   private record Outstanding(long tokens, long costMicros, int calls) {
     Outstanding plus(long t, long c, int n) {
@@ -160,6 +178,7 @@ public final class TenantBudgets implements BudgetGuard {
     if (reservationTtl.isNegative() || reservationTtl.isZero()) {
       throw new IllegalArgumentException("reservationTtl must be positive: " + reservationTtl);
     }
+    this.feed = contentionWait.isZero() ? null : store.releaseFeed().orElse(null);
   }
 
   public BudgetPeriod period() {
@@ -203,50 +222,73 @@ public final class TenantBudgets implements BudgetGuard {
     long deadline = 0;
     long pollMillis = MIN_POLL_MILLIS;
     boolean waited = false;
-    while (true) {
-      long seen = releasesSeen();
-      Instant now = clock.instant();
-      BudgetKey key = new BudgetKey(pipeline, tenant, period.start(now));
-      if (store.tryReserve(key, id, tokens, cost, limit, reservationTtl)) {
-        track(key, tokens, cost, 1);
-        if (waited) {
-          log.debug(
-              "pipeline={} tenant={} granted after waiting for in-flight calls", pipeline, tenant);
+    String watched = null;
+    try {
+      while (true) {
+        Seen seen = releasesSeen();
+        Instant now = clock.instant();
+        BudgetKey key = new BudgetKey(pipeline, tenant, period.start(now));
+        if (store.tryReserve(key, id, tokens, cost, limit, reservationTtl)) {
+          track(key, tokens, cost, 1);
+          if (waited) {
+            log.debug(
+                "pipeline={} tenant={} granted after waiting for in-flight calls",
+                pipeline,
+                tenant);
+          }
+          return new BudgetDecision.Granted(
+              key, model, tokens, cost, id, waitedSince(waited, waitStart));
         }
-        return new BudgetDecision.Granted(
-            key, model, tokens, cost, id, waitedSince(waited, waitStart));
+        BudgetUsage used = store.usage(key);
+        Holders holders =
+            contentionWait.isZero() ? null : fitsWithoutInFlight(key, used, limit, tokens, cost);
+        if (holders == null) {
+          return new BudgetDecision.Denied(
+              key, used, limit, period.next(now), waitedSince(waited, waitStart));
+        }
+        if (!waited) {
+          waited = true;
+          waitStart = System.nanoTime();
+          deadline = waitStart + contentionWait.toNanos();
+          log.debug(
+              "pipeline={} tenant={} budget held by in-flight calls ({}); waiting up to {}",
+              pipeline,
+              tenant,
+              holders,
+              contentionWait);
+          watched = watch(key);
+          if (watched != null) {
+            // A release between the refused charge and watch() sent a notice nobody heard; ask
+            // once more now that notices for this key wake us.
+            continue;
+          }
+        }
+        // Our own releases wake us. Other instances' arrive as notices while the store's feed is
+        // live; otherwise, or if a notice is lost, only asking the store again shows them.
+        long poll;
+        if (holders == Holders.ONLY_MINE) {
+          poll = 0;
+        } else if (feedLive()) {
+          poll = FEED_SAFETY_POLL_MILLIS;
+        } else {
+          poll = pollMillis;
+        }
+        if (!awaitRelease(seen, holders == Holders.OTHERS_TOO, deadline, poll)) {
+          log.debug(
+              "pipeline={} tenant={} in-flight calls did not free the budget within {}",
+              pipeline,
+              tenant,
+              contentionWait);
+          return new BudgetDecision.Denied(
+              key, store.usage(key), limit, period.next(now), waitedSince(waited, waitStart));
+        }
+        if (poll == pollMillis) {
+          pollMillis = Math.min(MAX_POLL_MILLIS, pollMillis * 2);
+        }
       }
-      BudgetUsage used = store.usage(key);
-      Holders holders =
-          contentionWait.isZero() ? null : fitsWithoutInFlight(key, used, limit, tokens, cost);
-      if (holders == null) {
-        return new BudgetDecision.Denied(
-            key, used, limit, period.next(now), waitedSince(waited, waitStart));
-      }
-      if (!waited) {
-        waited = true;
-        waitStart = System.nanoTime();
-        deadline = waitStart + contentionWait.toNanos();
-        log.debug(
-            "pipeline={} tenant={} budget held by in-flight calls ({}); waiting up to {}",
-            pipeline,
-            tenant,
-            holders,
-            contentionWait);
-      }
-      // Our own releases wake us; other instances' can only be seen by asking the store again.
-      long poll = holders == Holders.OTHERS_TOO ? pollMillis : 0;
-      if (!awaitRelease(seen, deadline, poll)) {
-        log.debug(
-            "pipeline={} tenant={} in-flight calls did not free the budget within {}",
-            pipeline,
-            tenant,
-            contentionWait);
-        return new BudgetDecision.Denied(
-            key, store.usage(key), limit, period.next(now), waitedSince(waited, waitStart));
-      }
-      if (poll > 0) {
-        pollMillis = Math.min(MAX_POLL_MILLIS, pollMillis * 2);
+    } finally {
+      if (watched != null) {
+        unwatch(watched);
       }
     }
   }
@@ -327,24 +369,76 @@ public final class TenantBudgets implements BudgetGuard {
     return waited ? Duration.ofNanos(Math.max(0, System.nanoTime() - waitStart)) : Duration.ZERO;
   }
 
-  private long releasesSeen() {
+  /**
+   * Starts listening for releases of {@code key} from other instances; returns the token to pass to
+   * {@link #unwatch}, or {@code null} when the store has no release feed.
+   */
+  private String watch(BudgetKey key) {
+    if (feed == null) {
+      return null;
+    }
+    String token = feed.tokenOf(key);
     lock.lock();
     try {
-      return releases;
+      if (subscription == null) {
+        // Subscribed on the first wait, so instances whose records never wait open nothing.
+        subscription = feed.subscribe(this::onRelease);
+      }
+      watching.merge(token, 1, Integer::sum);
+    } finally {
+      lock.unlock();
+    }
+    return token;
+  }
+
+  private void unwatch(String token) {
+    lock.lock();
+    try {
+      watching.computeIfPresent(token, (t, n) -> n > 1 ? n - 1 : null);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private boolean feedLive() {
+    return feed != null && feed.live();
+  }
+
+  /** A notice from the feed: wakes the waiters if any of them waits on {@code token}'s key. */
+  private void onRelease(String token) {
+    lock.lock();
+    try {
+      if (token == null ? !watching.isEmpty() : watching.containsKey(token)) {
+        notices++;
+        released.signalAll();
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** What a waiter has seen of {@code releases} and {@code notices}. */
+  private record Seen(long releases, long notices) {}
+
+  private Seen releasesSeen() {
+    lock.lock();
+    try {
+      return new Seen(releases, notices);
     } finally {
       lock.unlock();
     }
   }
 
   /**
-   * Waits until this instance releases a reservation after {@code seen}, or for at most {@code
-   * pollMillis} when that is positive; false once the deadline passed.
+   * Waits until this instance releases a reservation after {@code seen} or, with {@code othersToo},
+   * until a notice of another instance's release arrives; or for at most {@code pollMillis} when
+   * that is positive. False once the deadline passed.
    */
-  private boolean awaitRelease(long seen, long deadline, long pollMillis) {
+  private boolean awaitRelease(Seen seen, boolean othersToo, long deadline, long pollMillis) {
     lock.lock();
     try {
       long pollUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pollMillis);
-      while (releases == seen) {
+      while (releases == seen.releases() && (!othersToo || notices == seen.notices())) {
         long now = System.nanoTime();
         long left = deadline - now;
         if (left <= 0) {

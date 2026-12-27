@@ -27,10 +27,15 @@ final class PostgresLedgerSupport {
     return new PostgresResultLedger(dataSource, owner, purgeBatchSize);
   }
 
-  static BudgetStore createBudgetStore(DataSource dataSource, boolean initializeSchema) {
+  /**
+   * The returned store is {@link AutoCloseable}: as a bean, the context closes it on shutdown,
+   * which stops its release listener.
+   */
+  static BudgetStore createBudgetStore(
+      DataSource dataSource, boolean initializeSchema, boolean releaseNotifications) {
     if (initializeSchema) {
       LedgerSchema.migrate(dataSource); // idempotent; the budget table is migration V2
     }
-    return new PostgresBudgetStore(dataSource);
+    return new PostgresBudgetStore(dataSource, releaseNotifications);
   }
 }

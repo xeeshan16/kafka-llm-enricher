@@ -15,7 +15,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * a single instance, or as a soft guard; use the PostgreSQL store for a hard cap.
  *
  * <p>Reservations are tracked, so several {@link TenantBudgets} sharing one store in the same
- * process (pipelines built by hand, tests) see each other's in-flight calls.
+ * process (pipelines built by hand, tests) see each other's in-flight calls, and by default the
+ * store tells them at once when one ends ({@link #releaseFeed}).
  */
 public final class InMemoryBudgetStore implements BudgetStore {
 
@@ -24,6 +25,8 @@ public final class InMemoryBudgetStore implements BudgetStore {
   private final Map<BudgetKey, BudgetUsage> usage = new ConcurrentHashMap<>();
   private final Map<UUID, Reservation> reservations = new ConcurrentHashMap<>();
   private final Clock clock;
+  private final ReleaseListeners listeners;
+  private final BudgetReleaseFeed feed;
 
   public InMemoryBudgetStore() {
     this(Clock.systemUTC());
@@ -33,7 +36,36 @@ public final class InMemoryBudgetStore implements BudgetStore {
    * @param clock decides when reservations expire
    */
   public InMemoryBudgetStore(Clock clock) {
+    this(clock, true);
+  }
+
+  /**
+   * @param clock decides when reservations expire
+   * @param publishReleases whether {@link #releaseFeed} tells subscribers when reservations end;
+   *     without it they poll {@link #inFlight}, like instances on a store that sends no notices
+   */
+  public InMemoryBudgetStore(Clock clock, boolean publishReleases) {
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.listeners = publishReleases ? new ReleaseListeners() : null;
+    this.feed =
+        publishReleases
+            ? new BudgetReleaseFeed() {
+              @Override
+              public String tokenOf(BudgetKey key) {
+                return key.pipeline() + '\0' + key.tenant() + '\0' + key.periodStart();
+              }
+
+              @Override
+              public Subscription subscribe(Listener listener) {
+                return listeners.add(listener);
+              }
+
+              @Override
+              public boolean live() {
+                return true;
+              }
+            }
+            : null;
   }
 
   @Override
@@ -65,10 +97,20 @@ public final class InMemoryBudgetStore implements BudgetStore {
 
   @Override
   public void settleReservation(BudgetKey key, UUID id, long tokens, long costMicros, long calls) {
-    reservations.remove(id);
-    if (tokens != 0 || costMicros != 0 || calls != 0) {
+    boolean ended = reservations.remove(id) != null;
+    boolean adjusted = tokens != 0 || costMicros != 0 || calls != 0;
+    if (adjusted) {
       adjust(key, tokens, costMicros, calls);
     }
+    if (feed != null && (ended || adjusted)) {
+      listeners.publish(feed.tokenOf(key));
+    }
+  }
+
+  /** Tells subscribers at once, in process, when a reservation ends (unless turned off). */
+  @Override
+  public Optional<BudgetReleaseFeed> releaseFeed() {
+    return Optional.ofNullable(feed);
   }
 
   @Override
