@@ -28,10 +28,14 @@ by existing tests to copy from. Open a pull request against `dev` (see
   the worst effect of over-reserving without giving up the hard cap; a smaller reservation would
   still let a tenant use its last few calls, but needs a bound on how far concurrent calls may
   cross the cap.
-- **Wake waiters on other replicas with LISTEN/NOTIFY** instead of polling the reservation table
-  while a record waits on another replica's calls (ADR 0008 explains why polling came first).
-- **A metric for budget waits**: a timer for `contention-wait` waits tagged with pipeline and
-  outcome (granted or denied), next to `enricher.deferred`. **good first issue**
+- **Fair wake-ups across replicas**: a replica's own waiters see its releases in process, before
+  the notice reaches other replicas, so on PostgreSQL a quiet replica still loses most races for
+  freed budget (ADR 0009). A queue per key in the database (an advisory lock or a waiting-list
+  table) would make the order fair at the price of a query per reservation; measure with the
+  replica simulation in `PostgresBudgetStoreIT` first.
+- **A Grafana panel for budget waits** (`enricher_budget_wait_seconds`, p95 by outcome). The
+  series appears only after the first wait, so the dashboard check in CI needs a run that waits.
+  **good first issue**
 
 ## Quality and safety
 
@@ -64,6 +68,15 @@ by existing tests to copy from. Open a pull request against `dev` (see
   `scripts/build-dashboard.py`.
 
 ## Done since v0.1.0
+
+- **Release notices instead of polling** (unreleased): the statements that end a budget reservation
+  send `NOTIFY` with a hash of the key and each instance listens on one connection, so a record
+  waiting on another replica's calls is woken when they settle; a once-a-second safety poll covers
+  lost notices, polling comes back while the listener reconnects, and
+  `enricher.budgets.release-notifications=false` turns it off for PgBouncer
+  ([ADR 0009](adr/0009-wake-waiters-with-listen-notify.md)).
+- **A metric for budget waits** (unreleased): `enricher.budget.wait` by pipeline, tenant and
+  outcome, recorded only for reservations that waited.
 
 - **Reservations visible across replicas** (unreleased): every paid call is a row in
   `enricher_budget_reservations`, written and deleted in the statements of its charge and settle,

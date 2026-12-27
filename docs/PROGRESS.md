@@ -283,3 +283,33 @@
 
 - Polling is bounded: only while a record waits on another replica's calls, at most 4 queries a second per waiting worker after the first few, and never past `contention-wait`.
 - Each paid call on PostgreSQL now writes and deletes one reservation row inside statements it already ran; a refused charge costs one more indexed query.
+
+## Maintenance (2026-12-27): budget waits measured, and woken by NOTIFY
+
+**Why:** CI was green on main in all three finished repositories. The ROADMAP listed two follow-ups of ADR 0008: a metric for `contention-wait` waits (nothing showed how often records waited or for how long) and LISTEN/NOTIFY wake-ups, since a record waiting on another replica's calls could only see them settle by polling PostgreSQL from 20 ms to 250 ms.
+
+**Built**
+
+- `BudgetDecision.waited()` on both decisions, `UsageMeter.budgetWait` (default method), reported by the engine for every reservation that waited, and the `enricher.budget.wait` timer (pipeline, tenant, outcome) in the Micrometer exporter.
+- `BudgetStore.releaseFeed()` (default: none) and `BudgetReleaseFeed` (`tokenOf`, `subscribe`, `live`), with `ReleaseListeners` for implementations. The in-memory store has an in-process feed (on by default, `InMemoryBudgetStore(Clock, false)` turns it off).
+- PostgreSQL: the settle and end statements also run `pg_notify('enricher_budget_released', token)` in the same statement (the end only for a row it deleted). The token is 32 hex digits of SHA-256 over pipeline, tenant and window start. `PostgresReleaseFeed` holds one connection on a daemon thread started by the first wait, reads notices with `getNotifications(500 ms)`, reconnects with a backoff from 100 ms to 5 s, publishes a "check everything" notice after each `LISTEN`, and checks an idle connection every 30 s. `PostgresBudgetStore` is `AutoCloseable` and the driver is now a compile dependency of the module.
+- `TenantBudgets`: subscribes on the first wait and counts waiters per token. Notices wake only waiters held up by other replicas' calls; after its first refusal a waiter watches its key and asks once more at once; with a live feed it asks every second as a safety net, without one it polls as before.
+- Starter: `enricher.budgets.release-notifications` (default `true`) for PgBouncer in transaction pooling mode.
+- Tests: `TenantBudgetsTest` (a notice for its key wakes a waiter and one for another key does not; a lost notice is caught by the safety poll; a feed that is down falls back to polling; the in-memory store announces releases), waits on the existing contention tests, `CompositeUsageMeterTest`, `LedgeredEnricherCostTest` (waits reported with their outcome, none for decisions answered at once), `EnricherObservabilityAutoConfigurationTest` (the timer), and in `PostgresBudgetStoreIT` the announcements (settle, end, nothing for an unknown reservation or with notifications off), token stability, a waiter woken by the notice and the replica simulation in three arms.
+- Docs: [ADR 0009](adr/0009-wake-waiters-with-listen-notify.md), README (how it works, trade-off, configuration row, measured table, limitation), OBSERVABILITY, CHANGELOG, ROADMAP (both items done; fair wake-ups and a dashboard panel added).
+
+**Found while building**
+
+- The first CI run failed the new wake-up test: it settled the held call to 150 tokens, which left no room for the waiting 900 under a 1,000 cap, so the woken record was correctly denied (27 ms after the settle). Fixed in the test.
+- One drain per arm in the PostgreSQL simulation said little (the quiet replica waited once in each arm, 971 ms polling and 2,370 ms with notices), so it now runs three interleaved drains per arm and prints every wait.
+- On PostgreSQL the busy replica's own waiters wake in process before the quiet replica's notice arrives, so in the simulation the quiet replica still loses most races for freed budget. Recorded in ADR 0009 and as a roadmap item rather than claimed as a gain.
+
+**Measured** (two replicas, 15 and 1 workers, 300 records, 20,000-token cap, 612 tokens reserved and 160 used per call, `contention-wait: 10s`, simulated calls)
+
+- Locally, in memory, 10 runs per arm: median quiet wait 2,556 ms polling vs 252 ms with notices (250 ms calls), 302 ms vs 20 ms (20 ms calls); 122 granted in every run; store queries a little higher with notices (1,668 vs 1,575 and 1,638 vs 1,467, medians).
+- CI run [52113772252](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/52113772252) for `73c5173`, PostgreSQL, 3 runs per arm: 122 granted in all; reservation attempts 626/645/616 polling vs 630/635/617 with notices; quiet waits 181, 2669 / 1304, 1676 / 2965 ms vs 2899 / 2037 / 197, 216, 814, 846 ms. A record waiting on one call of another replica was granted 11 ms after the settle.
+
+**Verified**
+
+- Locally: the cost classes, `PostgresBudgetStore`, `PostgresReleaseFeed` and `PostgresBudgetStoreIT` compiled with `javac` against small stand-ins for slf4j, the pgjdbc interfaces, Testcontainers, JUnit and AssertJ; `TenantBudgetsTest` and `InMemoryBudgetStoreTest` ran under the stand-ins (29 of 30 passed; the one failure is a string assertion the stand-in does not support). The exact notifying SQL ran against a local PostgreSQL 16 through `psycopg`, with a listener receiving the notices (settle and end announced, an unknown reservation not). `google-java-format` 1.35.0 applied. Maven cannot reach Maven Central from the build workspace, so nothing ran under Maven locally.
+- In CI on `dev`: run [52113772252](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/52113772252) green on build, Error Prone, all unit and Testcontainers tests (`TenantBudgetsTest` 24, `PostgresBudgetStoreIT` 17, `LedgeredEnricherCostTest` 10, `CostControlIT` 2), format, Docker, Helm, the Ollama eval and the clean-clone quick start.

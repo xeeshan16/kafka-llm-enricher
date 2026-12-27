@@ -37,6 +37,20 @@ All notable changes to this project are documented here. The format follows
   `TenantBudgets.reservationTtl()`; `InMemoryBudgetStore(Clock)`.
 - `BudgetDecision.Granted.reservation()`: the reservation id of a grant; the four-argument
   constructor still exists and creates a grant without one.
+- `enricher.budget.wait` timer (`enricher_budget_wait_seconds`) by pipeline, tenant and outcome
+  (granted, denied): how long a reservation waited for in-flight calls. `BudgetDecision.waited()`
+  on both decisions (the existing constructors create decisions that did not wait) and
+  `UsageMeter.budgetWait`, a default method.
+- Release notices on PostgreSQL: the statements that settle or end a reservation also send
+  `NOTIFY enricher_budget_released` with a hash of the budget key, and `PostgresReleaseFeed`
+  listens on one connection per store, started by the first record that waits, reconnecting with a
+  backoff. A record waiting on another replica's calls is woken when they settle and asks the store
+  once a second as a safety net, instead of polling from 20 ms to 250 ms. `BudgetStore.releaseFeed()`
+  (default: none), `BudgetReleaseFeed` and `ReleaseListeners` for custom stores; the in-memory store
+  has an in-process feed (`InMemoryBudgetStore(Clock, boolean)` turns it off). See ADR 0009.
+- `enricher.budgets.release-notifications` (default `true`) and
+  `PostgresBudgetStore(DataSource, boolean)`: turn the notices off behind PgBouncer in transaction
+  or statement pooling mode, where `LISTEN` receives nothing.
 
 ### Changed
 - Pipelines with a budget now wait up to 5 s for their own in-flight calls before applying the
@@ -49,6 +63,9 @@ All notable changes to this project are documented here. The format follows
   simulation (15 and 1 workers, 122 calls fit), 98 to 122 calls were granted before (median 117.5
   over 10 local runs); now all 122 are. Each paid call writes and deletes one reservation row, and a
   refused charge costs one more indexed query.
+- `enricher-ledger-postgres` depends on the PostgreSQL JDBC driver at compile scope (it was a test
+  dependency), for `LISTEN`. `PostgresBudgetStore` is `AutoCloseable`; the Spring context closes it
+  on shutdown, which stops the listener.
 - `PostgresResultLedger.purgeCompletedBefore` deletes in batches (`batch-size`, default 1,000) with
   `FOR UPDATE SKIP LOCKED` instead of one statement, so a large backlog never holds locks for long
   and does not wait on rows that workers are using.
