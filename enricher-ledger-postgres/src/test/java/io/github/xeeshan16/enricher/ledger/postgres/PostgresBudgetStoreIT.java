@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -33,6 +34,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -373,30 +375,29 @@ class PostgresBudgetStoreIT {
   void replicasWaitForEachOthersInFlightCallsOnPostgres() throws Exception {
     Drained countersOnly =
         drainReplicas(() -> new CountersOnly(new PostgresBudgetStore(dataSource, false)));
-    Drained polling = drainReplicas(() -> new PostgresBudgetStore(dataSource, false));
-    Drained notified = drainReplicas(() -> new PostgresBudgetStore(dataSource, true));
     System.out.println("budget: replicas, reservations not shared " + countersOnly);
-    System.out.println("budget: replicas, reservations shared, polling " + polling);
-    System.out.println("budget: replicas, reservations shared, release notices " + notified);
-    for (Drained shared : List.of(polling, notified)) {
-      assertThat(shared.granted()).isEqualTo(122);
-      assertThat(shared.tokens()).isEqualTo(122L * 160);
-    }
     assertThat(countersOnly.granted()).isLessThanOrEqualTo(122);
     assertThat(countersOnly.tokens()).isLessThanOrEqualTo(20_000);
+    // Three runs of each, interleaved, since one run's waits depend on timing.
+    for (int run = 1; run <= 3; run++) {
+      Drained polling = drainReplicas(() -> new PostgresBudgetStore(dataSource, false));
+      Drained notified = drainReplicas(() -> new PostgresBudgetStore(dataSource, true));
+      System.out.println("budget: replicas run " + run + ", shared, polling " + polling);
+      System.out.println("budget: replicas run " + run + ", shared, release notices " + notified);
+      for (Drained shared : List.of(polling, notified)) {
+        assertThat(shared.granted()).isEqualTo(122);
+        assertThat(shared.tokens()).isEqualTo(122L * 160);
+      }
+    }
   }
 
   /**
-   * What one drain did: records granted and deferred, tokens spent, and the waits of the quiet
-   * replica's records (count and median in ms) with what the quiet replica was granted.
+   * What one drain did: records granted and deferred, tokens spent, reservation attempts made to
+   * the store by both replicas, and the waits of the quiet replica's records (in ms) with what the
+   * quiet replica was granted.
    */
   private record Drained(
-      int granted,
-      int deferred,
-      long tokens,
-      int quietGranted,
-      int quietWaits,
-      long quietMedianMs) {
+      int granted, int deferred, long tokens, long attempts, int quietGranted, List<Long> waits) {
     @Override
     public String toString() {
       return "granted="
@@ -405,12 +406,53 @@ class PostgresBudgetStoreIT {
           + deferred
           + " tokens="
           + tokens
-          + "/20000 quiet_granted="
+          + "/20000 reserve_attempts="
+          + attempts
+          + " quiet_granted="
           + quietGranted
-          + " quiet_waits="
-          + quietWaits
-          + " quiet_wait_median_ms="
-          + quietMedianMs;
+          + " quiet_waits_ms="
+          + waits;
+    }
+  }
+
+  /** Counts reservation attempts; everything else is passed through. */
+  private record Counting(BudgetStore inner, AtomicLong attempts) implements BudgetStore {
+    @Override
+    public boolean tryCharge(BudgetKey key, long tokens, long costMicros, BudgetLimit limit) {
+      return inner.tryCharge(key, tokens, costMicros, limit);
+    }
+
+    @Override
+    public boolean tryReserve(
+        BudgetKey key, UUID id, long tokens, long costMicros, BudgetLimit limit, Duration ttl) {
+      attempts.incrementAndGet();
+      return inner.tryReserve(key, id, tokens, costMicros, limit, ttl);
+    }
+
+    @Override
+    public void settleReservation(
+        BudgetKey key, UUID id, long tokens, long costMicros, long calls) {
+      inner.settleReservation(key, id, tokens, costMicros, calls);
+    }
+
+    @Override
+    public Optional<BudgetUsage> inFlight(BudgetKey key) {
+      return inner.inFlight(key);
+    }
+
+    @Override
+    public Optional<BudgetReleaseFeed> releaseFeed() {
+      return inner.releaseFeed();
+    }
+
+    @Override
+    public void adjust(BudgetKey key, long tokens, long costMicros, long calls) {
+      inner.adjust(key, tokens, costMicros, calls);
+    }
+
+    @Override
+    public BudgetUsage usage(BudgetKey key) {
+      return inner.usage(key);
     }
   }
 
@@ -420,11 +462,12 @@ class PostgresBudgetStoreIT {
     String tenant = "replicas-" + UUID.randomUUID();
     BudgetStore[] own = new BudgetStore[2];
     TenantBudgets[] replicas = new TenantBudgets[2];
+    AtomicLong attempts = new AtomicLong();
     for (int i = 0; i < replicas.length; i++) {
       own[i] = stores.get();
       replicas[i] =
           new TenantBudgets(
-              own[i],
+              new Counting(own[i], attempts),
               new PriceTable(Map.of()),
               BudgetPeriod.DAILY,
               new BudgetLimit(20_000, -1),
@@ -481,9 +524,9 @@ class PostgresBudgetStoreIT {
         granted.get(),
         deferred.get(),
         replicas[0].usage("triage", tenant).tokens(),
+        attempts.get(),
         quietGranted.get(),
-        waits.size(),
-        waits.isEmpty() ? 0 : waits.get(waits.size() / 2));
+        waits);
   }
 
   private static void closeQuietly(BudgetStore store) {
@@ -594,7 +637,7 @@ class PostgresBudgetStoreIT {
         Thread.sleep(1200); // past the first safety poll
         assertThat(waiting).isNotDone();
         long settledAt = System.nanoTime();
-        busy.settle(held, new TokenUsage(100, 50));
+        busy.settle(held, new TokenUsage(50, 50)); // 100 used: the waiting 900 fits exactly
         BudgetDecision decision = waiting.get(10, TimeUnit.SECONDS);
         long afterSettleMs = (System.nanoTime() - settledAt) / 1_000_000;
         System.out.println(
