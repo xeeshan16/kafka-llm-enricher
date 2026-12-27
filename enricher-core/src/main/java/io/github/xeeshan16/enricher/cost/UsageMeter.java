@@ -1,6 +1,7 @@
 package io.github.xeeshan16.enricher.cost;
 
 import io.github.xeeshan16.enricher.llm.TokenUsage;
+import java.time.Duration;
 import java.util.List;
 
 /**
@@ -36,6 +37,13 @@ public interface UsageMeter {
 
   /** Personal data was masked in a prompt: {@code count} distinct values of type {@code label}. */
   default void piiMasked(String pipeline, String label, int count) {}
+
+  /**
+   * A budget reservation waited {@code waited} for in-flight calls to settle (see {@link
+   * TenantBudgets}) and was then {@code granted} or denied. Not reported for reservations answered
+   * at once.
+   */
+  default void budgetWait(String pipeline, String tenant, boolean granted, Duration waited) {}
 
   /**
    * One meter that forwards every event to each of {@code meters} in order, for example in-memory
@@ -83,6 +91,11 @@ public interface UsageMeter {
       @Override
       public void piiMasked(String pipeline, String label, int count) {
         all.forEach(m -> m.piiMasked(pipeline, label, count));
+      }
+
+      @Override
+      public void budgetWait(String pipeline, String tenant, boolean granted, Duration waited) {
+        all.forEach(m -> m.budgetWait(pipeline, tenant, granted, waited));
       }
     };
   }

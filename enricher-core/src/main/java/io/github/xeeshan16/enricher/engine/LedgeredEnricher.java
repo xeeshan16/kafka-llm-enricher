@@ -266,6 +266,7 @@ public final class LedgeredEnricher {
                     tenant,
                     key.model(),
                     TokenEstimator.estimate(prepared.request()));
+            reportWait(prepared.pipeline().name(), tenant, decision);
             if (decision instanceof BudgetDecision.Denied denied) {
               releaseQuietly(key, acquired.token());
               return new Attempt.OverBudget(denied);
@@ -366,6 +367,7 @@ public final class LedgeredEnricher {
     if (budgets != null) {
       BudgetDecision decision =
           budgets.reserve(pipeline, tenant, key.model(), TokenEstimator.estimate(request));
+      reportWait(pipeline, tenant, decision);
       if (decision instanceof BudgetDecision.Denied) {
         log.debug("pipeline={} tenant={} no budget left for a repair of {}", pipeline, tenant, key);
         return null;
@@ -393,6 +395,13 @@ public final class LedgeredEnricher {
       settleQuietly(budgets, grant, repaired.usage());
     }
     return repaired;
+  }
+
+  private void reportWait(String pipeline, String tenant, BudgetDecision decision) {
+    if (decision.waited().isPositive()) {
+      meter.budgetWait(
+          pipeline, tenant, decision instanceof BudgetDecision.Granted, decision.waited());
+    }
   }
 
   private void settleQuietly(BudgetGuard budgets, BudgetDecision.Granted grant, TokenUsage usage) {

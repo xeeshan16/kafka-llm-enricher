@@ -5,6 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.xeeshan16.enricher.MutableClock;
 import io.github.xeeshan16.enricher.TestPipelines;
+import io.github.xeeshan16.enricher.cost.BudgetDecision;
+import io.github.xeeshan16.enricher.cost.BudgetGuard;
+import io.github.xeeshan16.enricher.cost.BudgetKey;
 import io.github.xeeshan16.enricher.cost.BudgetLimit;
 import io.github.xeeshan16.enricher.cost.BudgetPeriod;
 import io.github.xeeshan16.enricher.cost.BudgetUsage;
@@ -16,9 +19,11 @@ import io.github.xeeshan16.enricher.cost.SkipRule;
 import io.github.xeeshan16.enricher.cost.TenantBudgets;
 import io.github.xeeshan16.enricher.cost.TenantResolver;
 import io.github.xeeshan16.enricher.cost.UsageAccounting;
+import io.github.xeeshan16.enricher.cost.UsageMeter;
 import io.github.xeeshan16.enricher.ledger.Claim;
 import io.github.xeeshan16.enricher.ledger.InMemoryResultLedger;
 import io.github.xeeshan16.enricher.llm.LlmProviderException;
+import io.github.xeeshan16.enricher.llm.TokenUsage;
 import io.github.xeeshan16.enricher.llm.fake.FakeLlmProvider;
 import io.github.xeeshan16.enricher.llm.fake.SchemaAwareResponder;
 import io.github.xeeshan16.enricher.pipeline.InputRecord;
@@ -27,6 +32,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -239,6 +245,113 @@ class LedgeredEnricherCostTest {
     // Settled to the fake's estimate of the real usage, well under the 256-token output cap.
     long input = result.outcome().response().usage().inputTokens();
     assertThat(spent.tokens()).isEqualTo(input + 4);
+  }
+
+  /** Answers every reservation with the given decision; records what is settled and refunded. */
+  private static final class FixedGuard implements BudgetGuard {
+    private final BudgetDecision decision;
+    final AtomicInteger settled = new AtomicInteger();
+
+    FixedGuard(BudgetDecision decision) {
+      this.decision = decision;
+    }
+
+    @Override
+    public BudgetDecision reserve(
+        String pipeline, String tenant, String model, TokenUsage estimate) {
+      return decision;
+    }
+
+    @Override
+    public void settle(BudgetDecision.Granted grant, TokenUsage actual) {
+      settled.incrementAndGet();
+    }
+
+    @Override
+    public void refund(BudgetDecision.Granted grant) {}
+  }
+
+  /** Keeps the budget waits it is told about, as {@code tenant/outcome/millis}. */
+  private static final class WaitRecorder implements UsageMeter {
+    final List<String> waits = new CopyOnWriteArrayList<>();
+
+    @Override
+    public void providerCall(String pipeline, String tenant, String model, TokenUsage u) {}
+
+    @Override
+    public void ledgerHit(String pipeline, String tenant, String model, TokenUsage u) {}
+
+    @Override
+    public void skipped(String pipeline, String tenant, String reason) {}
+
+    @Override
+    public void deferred(String pipeline, String tenant) {}
+
+    @Override
+    public void downgraded(String pipeline, String tenant, String from, String to) {}
+
+    @Override
+    public void budgetWait(String pipeline, String tenant, boolean granted, Duration waited) {
+      waits.add(tenant + "/" + (granted ? "granted" : "denied") + "/" + waited.toMillis());
+    }
+  }
+
+  @Test
+  void budgetWaitsAreReportedWithTheirOutcome() {
+    BudgetKey key =
+        new BudgetKey(pipeline.name(), "Acme", BudgetPeriod.DAILY.start(clock.instant()));
+    WaitRecorder recorder = new WaitRecorder();
+    LedgeredEnricher enricher =
+        new LedgeredEnricher(
+            new Enricher(new FakeLlmProvider(new SchemaAwareResponder())),
+            ledger,
+            SETTINGS,
+            clock,
+            clock::advance,
+            UsageMeter.composite(List.of(usage, recorder)));
+
+    FixedGuard waitedThenGranted =
+        new FixedGuard(
+            new BudgetDecision.Granted(key, "fake-1", 1, 1, null, Duration.ofMillis(40)));
+    LedgeredEnricher.Result granted =
+        enricher.process(
+            pipeline,
+            dispute(1, "Acme", 50),
+            policy(List.of(), waitedThenGranted, OverBudgetAction.DEFER));
+    assertThat(granted.outcome()).isInstanceOf(EnrichmentOutcome.Enriched.class);
+    assertThat(waitedThenGranted.settled).hasValue(1);
+
+    FixedGuard waitedThenDenied =
+        new FixedGuard(
+            new BudgetDecision.Denied(
+                key,
+                new BudgetUsage(10, 0, 1),
+                new BudgetLimit(10, -1),
+                BudgetPeriod.DAILY.next(clock.instant()),
+                Duration.ofSeconds(5)));
+    LedgeredEnricher.Result denied =
+        enricher.process(
+            pipeline,
+            dispute(2, "Acme", 50),
+            policy(List.of(), waitedThenDenied, OverBudgetAction.DEFER));
+    assertThat(denied.outcome()).isInstanceOf(EnrichmentOutcome.Deferred.class);
+
+    FixedGuard atOnce = new FixedGuard(new BudgetDecision.Granted(key, "fake-1", 1, 1));
+    enricher.process(
+        pipeline, dispute(3, "Acme", 50), policy(List.of(), atOnce, OverBudgetAction.DEFER));
+
+    // A decision answered at once is not a wait.
+    assertThat(recorder.waits).containsExactly("Acme/granted/40", "Acme/denied/5000");
+  }
+
+  private CostPolicy policy(List<SkipRule> rules, BudgetGuard budgets, OverBudgetAction action) {
+    return new CostPolicy(
+        rules,
+        TenantResolver.jsonPointer("/merchant"),
+        budgets,
+        action,
+        null,
+        OverBudgetAction.SKIP);
   }
 
   @Test

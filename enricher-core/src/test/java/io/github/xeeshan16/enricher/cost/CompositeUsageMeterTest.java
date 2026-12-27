@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.xeeshan16.enricher.llm.TokenUsage;
 import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -36,6 +38,38 @@ class CompositeUsageMeterTest {
       assertThat(meter.quality("p").repaired()).isEqualTo(1);
       assertThat(meter.quality("p").masked()).containsEntry("PAN", 2L);
     }
+  }
+
+  @Test
+  void forwardsBudgetWaits() {
+    List<String> seen = new ArrayList<>();
+    UsageMeter recording =
+        new UsageMeter() {
+          @Override
+          public void providerCall(String pipeline, String tenant, String model, TokenUsage u) {}
+
+          @Override
+          public void ledgerHit(String pipeline, String tenant, String model, TokenUsage u) {}
+
+          @Override
+          public void skipped(String pipeline, String tenant, String reason) {}
+
+          @Override
+          public void deferred(String pipeline, String tenant) {}
+
+          @Override
+          public void downgraded(String pipeline, String tenant, String from, String to) {}
+
+          @Override
+          public void budgetWait(String pipeline, String tenant, boolean granted, Duration w) {
+            seen.add(pipeline + "/" + tenant + "/" + granted + "/" + w.toMillis());
+          }
+        };
+    UsageMeter both = UsageMeter.composite(List.of(recording, recording));
+
+    both.budgetWait("p", "t", true, Duration.ofMillis(40));
+
+    assertThat(seen).containsExactly("p/t/true/40", "p/t/true/40");
   }
 
   @Test

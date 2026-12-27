@@ -1,10 +1,18 @@
 package io.github.xeeshan16.enricher.cost;
 
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.UUID;
 
 /** The answer to a budget reservation. */
 public sealed interface BudgetDecision {
+
+  /**
+   * How long the reservation waited for in-flight calls to settle before this answer; {@link
+   * Duration#ZERO} when it was answered at once.
+   */
+  Duration waited();
 
   /**
    * The estimate was charged; settle it with the real usage once the call returns, or refund it if
@@ -15,13 +23,24 @@ public sealed interface BudgetDecision {
    * @param costMicros micro-USD reserved
    * @param reservation identifies the reservation in the {@link BudgetStore}; {@code null} for a
    *     grant that was not recorded as one
+   * @param waited how long the grant waited for in-flight calls
    */
-  record Granted(BudgetKey key, String model, long tokens, long costMicros, UUID reservation)
+  record Granted(
+      BudgetKey key, String model, long tokens, long costMicros, UUID reservation, Duration waited)
       implements BudgetDecision {
+
+    public Granted {
+      Objects.requireNonNull(waited, "waited");
+    }
+
+    /** A grant answered at once. */
+    public Granted(BudgetKey key, String model, long tokens, long costMicros, UUID reservation) {
+      this(key, model, tokens, costMicros, reservation, Duration.ZERO);
+    }
 
     /** A grant that was not recorded as a reservation in the store. */
     public Granted(BudgetKey key, String model, long tokens, long costMicros) {
-      this(key, model, tokens, costMicros, null);
+      this(key, model, tokens, costMicros, null, Duration.ZERO);
     }
   }
 
@@ -31,9 +50,20 @@ public sealed interface BudgetDecision {
    * @param usage spend so far in the window
    * @param limit the tenant's caps
    * @param resetsAt when the window ends and the budget starts again
+   * @param waited how long the reservation waited for in-flight calls before giving up
    */
-  record Denied(BudgetKey key, BudgetUsage usage, BudgetLimit limit, Instant resetsAt)
+  record Denied(
+      BudgetKey key, BudgetUsage usage, BudgetLimit limit, Instant resetsAt, Duration waited)
       implements BudgetDecision {
+
+    public Denied {
+      Objects.requireNonNull(waited, "waited");
+    }
+
+    /** A denial answered at once. */
+    public Denied(BudgetKey key, BudgetUsage usage, BudgetLimit limit, Instant resetsAt) {
+      this(key, usage, limit, resetsAt, Duration.ZERO);
+    }
 
     /** A short explanation for logs and failure headers. */
     public String detail() {

@@ -199,6 +199,7 @@ public final class TenantBudgets implements BudgetGuard {
     long tokens = estimate.totalTokens();
     long cost = prices.costMicros(model, estimate);
     UUID id = UUID.randomUUID();
+    long waitStart = 0;
     long deadline = 0;
     long pollMillis = MIN_POLL_MILLIS;
     boolean waited = false;
@@ -212,17 +213,20 @@ public final class TenantBudgets implements BudgetGuard {
           log.debug(
               "pipeline={} tenant={} granted after waiting for in-flight calls", pipeline, tenant);
         }
-        return new BudgetDecision.Granted(key, model, tokens, cost, id);
+        return new BudgetDecision.Granted(
+            key, model, tokens, cost, id, waitedSince(waited, waitStart));
       }
       BudgetUsage used = store.usage(key);
       Holders holders =
           contentionWait.isZero() ? null : fitsWithoutInFlight(key, used, limit, tokens, cost);
       if (holders == null) {
-        return new BudgetDecision.Denied(key, used, limit, period.next(now));
+        return new BudgetDecision.Denied(
+            key, used, limit, period.next(now), waitedSince(waited, waitStart));
       }
       if (!waited) {
         waited = true;
-        deadline = System.nanoTime() + contentionWait.toNanos();
+        waitStart = System.nanoTime();
+        deadline = waitStart + contentionWait.toNanos();
         log.debug(
             "pipeline={} tenant={} budget held by in-flight calls ({}); waiting up to {}",
             pipeline,
@@ -238,7 +242,8 @@ public final class TenantBudgets implements BudgetGuard {
             pipeline,
             tenant,
             contentionWait);
-        return new BudgetDecision.Denied(key, store.usage(key), limit, period.next(now));
+        return new BudgetDecision.Denied(
+            key, store.usage(key), limit, period.next(now), waitedSince(waited, waitStart));
       }
       if (poll > 0) {
         pollMillis = Math.min(MAX_POLL_MILLIS, pollMillis * 2);
@@ -316,6 +321,10 @@ public final class TenantBudgets implements BudgetGuard {
       return null;
     }
     return others ? Holders.OTHERS_TOO : Holders.ONLY_MINE;
+  }
+
+  private static Duration waitedSince(boolean waited, long waitStart) {
+    return waited ? Duration.ofNanos(Math.max(0, System.nanoTime() - waitStart)) : Duration.ZERO;
   }
 
   private long releasesSeen() {

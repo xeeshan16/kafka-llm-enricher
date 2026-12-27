@@ -6,6 +6,8 @@ import io.github.xeeshan16.enricher.llm.TokenUsage;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import java.time.Duration;
 import java.util.Objects;
 
 /**
@@ -28,6 +30,9 @@ import java.util.Objects;
  *   <tr><td>{@code enricher.repairs}</td><td>repair prompts by {@code result} (fixed,
  *       failed)</td></tr>
  *   <tr><td>{@code enricher.pii.masked}</td><td>values masked in prompts by {@code type}</td></tr>
+ *   <tr><td>{@code enricher.budget.wait} [{@code enricher_budget_wait_seconds}]</td>
+ *       <td>time a reservation waited for in-flight calls, by pipeline, tenant and {@code
+ *       outcome} (granted, denied)</td></tr>
  * </table>
  *
  * <p>Tenant tags are bounded by {@link TenantTags}.
@@ -130,6 +135,26 @@ public final class MicrometerUsageMeter implements UsageMeter {
         .tags("pipeline", pipeline, "type", label)
         .register(registry)
         .increment(count);
+  }
+
+  @Override
+  public void budgetWait(String pipeline, String tenant, boolean granted, Duration waited) {
+    Timer.builder("enricher.budget.wait")
+        .description(
+            "Time a budget reservation waited for in-flight calls to settle, by outcome (granted,"
+                + " denied); reservations answered at once are not recorded")
+        .publishPercentileHistogram()
+        .minimumExpectedValue(Duration.ofMillis(1))
+        .maximumExpectedValue(Duration.ofMinutes(1))
+        .tags(
+            "pipeline",
+            pipeline,
+            "tenant",
+            tenants.tag(tenant),
+            "outcome",
+            granted ? "granted" : "denied")
+        .register(registry)
+        .record(waited);
   }
 
   private Counter counter(String name, String pipeline, String tenant, String model) {

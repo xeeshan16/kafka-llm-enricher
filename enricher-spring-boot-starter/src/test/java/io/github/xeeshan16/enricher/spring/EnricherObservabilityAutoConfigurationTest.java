@@ -12,9 +12,11 @@ import io.github.xeeshan16.enricher.llm.observation.ObservedLlmProvider;
 import io.github.xeeshan16.enricher.llm.ratelimit.RateLimitedLlmProvider;
 import io.github.xeeshan16.enricher.llm.resilience.ResilientLlmProvider;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.actuate.health.Status;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -131,6 +133,23 @@ class EnricherObservabilityAutoConfigurationTest {
                   .isEqualTo(1);
               assertThat(registry.get("enricher.pii.masked").tag("type", "PAN").counter().count())
                   .isEqualTo(2);
+              enricher.meter().budgetWait("triage", "acme", true, Duration.ofMillis(30));
+              enricher.meter().budgetWait("triage", "acme", true, Duration.ofMillis(50));
+              enricher.meter().budgetWait("triage", "acme", false, Duration.ofSeconds(5));
+              Timer grantedWaits =
+                  registry
+                      .get("enricher.budget.wait")
+                      .tags("pipeline", "triage", "tenant", "acme", "outcome", "granted")
+                      .timer();
+              assertThat(grantedWaits.count()).isEqualTo(2);
+              assertThat(grantedWaits.totalTime(TimeUnit.MILLISECONDS)).isEqualTo(80);
+              assertThat(
+                      registry
+                          .get("enricher.budget.wait")
+                          .tag("outcome", "denied")
+                          .timer()
+                          .max(TimeUnit.SECONDS))
+                  .isEqualTo(5);
 
               // Engine and limiter meters exist from the start, at zero.
               assertThat(

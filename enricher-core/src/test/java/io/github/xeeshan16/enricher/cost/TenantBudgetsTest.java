@@ -161,7 +161,10 @@ class TenantBudgetsTest {
 
       // b settles too: 540 used, so the fourth call fits.
       budgets.settle(b, new TokenUsage(100, 20));
-      assertThat(fourth.get(5, TimeUnit.SECONDS)).isInstanceOf(BudgetDecision.Granted.class);
+      BudgetDecision granted = fourth.get(5, TimeUnit.SECONDS);
+      assertThat(granted).isInstanceOf(BudgetDecision.Granted.class);
+      // It waited through both sleeps above.
+      assertThat(granted.waited()).isGreaterThanOrEqualTo(Duration.ofMillis(300));
     }
     assertThat(budgets.usage("p", "acme").tokens()).isEqualTo(120 + 120 + 300 + 300);
     assertThat(budgets.inFlight()).isEqualTo(2);
@@ -199,6 +202,7 @@ class TenantBudgetsTest {
     assertThat(decision).isInstanceOf(BudgetDecision.Denied.class);
     assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
     assertThat(((BudgetDecision.Denied) decision).usage().tokens()).isEqualTo(900);
+    assertThat(decision.waited()).isZero();
   }
 
   @Test
@@ -212,6 +216,7 @@ class TenantBudgetsTest {
     assertThat(decision).isInstanceOf(BudgetDecision.Denied.class);
     assertThat(Duration.ofNanos(System.nanoTime() - start))
         .isGreaterThanOrEqualTo(Duration.ofMillis(200));
+    assertThat(decision.waited()).isGreaterThanOrEqualTo(Duration.ofMillis(200));
     assertThat(budgets.usage("p", "acme").tokens()).isEqualTo(600);
   }
 
