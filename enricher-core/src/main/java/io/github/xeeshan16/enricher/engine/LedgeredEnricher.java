@@ -365,6 +365,7 @@ public final class LedgeredEnricher {
       releaseQuietly(key, token);
       throw e;
     }
+    boolean storeFailure = repairsDone && settings.storesFailedAnswers();
     switch (outcome) {
       case EnrichmentOutcome.Enriched enriched -> {
         LedgerEntry ours =
@@ -379,7 +380,7 @@ public final class LedgeredEnricher {
         log.info("ledger key {} was completed by another worker first; publishing its result", key);
         return new Result(fromLedger(prepared, winner), ResultSource.LEDGER, tenant);
       }
-      case EnrichmentOutcome.Failed failed when repairsDone && settings.storesFailedAnswers() -> {
+      case EnrichmentOutcome.Failed failed when storeFailure -> {
         failQuietly(
             key,
             token,
