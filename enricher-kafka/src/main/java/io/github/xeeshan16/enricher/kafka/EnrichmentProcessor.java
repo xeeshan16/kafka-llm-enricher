@@ -4,6 +4,7 @@ import io.github.xeeshan16.enricher.cost.CostPolicy;
 import io.github.xeeshan16.enricher.engine.EnrichmentOutcome;
 import io.github.xeeshan16.enricher.engine.FailureReason;
 import io.github.xeeshan16.enricher.engine.LedgeredEnricher;
+import io.github.xeeshan16.enricher.engine.ResultSource;
 import io.github.xeeshan16.enricher.ledger.LedgerBusyException;
 import io.github.xeeshan16.enricher.llm.LlmProviderException;
 import io.github.xeeshan16.enricher.pipeline.InputRecord;
@@ -184,14 +185,17 @@ public final class EnrichmentProcessor implements RecordProcessor {
           }
           case EnrichmentOutcome.Failed failed -> {
             log.warn(
-                "pipeline={} cannot enrich {}-{}@{}: {} {}",
+                "pipeline={} cannot enrich {}-{}@{}: {} {}{}",
                 pipeline.name(),
                 input.topic(),
                 input.partition(),
                 input.offset(),
                 failed.reason(),
-                failed.detail());
-            yield List.of(failures.deadLetter(record, stage, failed.reason(), failed.detail()));
+                failed.detail(),
+                result.source() == ResultSource.LEDGER ? " (stored answer, not paid again)" : "");
+            yield List.of(
+                failures.deadLetter(
+                    record, stage, failed.reason(), failed.detail(), result.source()));
           }
         };
       } catch (LedgerBusyException e) {

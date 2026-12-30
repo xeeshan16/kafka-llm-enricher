@@ -96,6 +96,10 @@ class EnricherObservabilityAutoConfigurationTest {
                     .providerCall("triage", tenant, "fake-1", new TokenUsage(1000, 500));
               }
               enricher.meter().ledgerHit("triage", "acme", "fake-1", new TokenUsage(1000, 500));
+              enricher
+                  .meter()
+                  .storedFailureHit(
+                      "triage", "globex", "fake-1", "INVALID_JSON", new TokenUsage(1000, 500));
               enricher.meter().repairAttempt("triage", "acme", "fake-1", true);
               enricher.meter().piiMasked("triage", "PAN", 2);
 
@@ -121,6 +125,23 @@ class EnricherObservabilityAutoConfigurationTest {
                   .isCloseTo(0.006, org.assertj.core.data.Offset.offset(1e-9));
               assertThat(
                       registry.get("enricher.cost.saved").tags("tenant", "acme").counter().count())
+                  .isCloseTo(0.006, org.assertj.core.data.Offset.offset(1e-9));
+              // A stored failure is counted on its own and saves like a ledger hit.
+              assertThat(
+                      registry
+                          .get("enricher.ledger.failure.hits")
+                          .tags("tenant", "globex", "reason", "INVALID_JSON")
+                          .counter()
+                          .count())
+                  .isEqualTo(1);
+              assertThat(registry.find("enricher.ledger.hits").tags("tenant", "globex").counter())
+                  .isNull();
+              assertThat(
+                      registry
+                          .get("enricher.cost.saved")
+                          .tags("tenant", "globex")
+                          .counter()
+                          .count())
                   .isCloseTo(0.006, org.assertj.core.data.Offset.offset(1e-9));
               assertThat(
                       registry

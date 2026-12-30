@@ -18,7 +18,8 @@ public final class EnricherHeaders {
 
   /**
    * {@code provider} when this delivery paid for a model call, {@code ledger} when it reused a
-   * stored result, {@code none} on skipped envelopes.
+   * stored result, {@code none} on skipped envelopes. Also on dead letters of unusable answers:
+   * {@code ledger} there means a stored failure was reused and nothing was paid.
    */
   public static final String RESULT_SOURCE = "enricher-result-source";
 

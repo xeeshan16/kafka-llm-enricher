@@ -27,6 +27,7 @@ class CompositeUsageMeterTest {
     both.downgraded("p", "t", "m", "m-mini");
     both.repairAttempt("p", "t", "m", true);
     both.piiMasked("p", "PAN", 2);
+    both.storedFailureHit("p", "t", "m", "INVALID_JSON", new TokenUsage(3, 2));
 
     for (UsageAccounting meter : List.of(a, b)) {
       UsageAccounting.Line total = meter.total("p");
@@ -37,6 +38,9 @@ class CompositeUsageMeterTest {
       assertThat(total.downgraded()).isEqualTo(1);
       assertThat(meter.quality("p").repaired()).isEqualTo(1);
       assertThat(meter.quality("p").masked()).containsEntry("PAN", 2L);
+      assertThat(meter.storedFailureHits("p")).isEqualTo(1);
+      // The ledger hit saved 15 tokens, the stored failure 5.
+      assertThat(total.savedTokens()).isEqualTo(20);
     }
   }
 

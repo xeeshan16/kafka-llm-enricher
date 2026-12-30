@@ -33,6 +33,10 @@ import java.util.Objects;
  *   <tr><td>{@code enricher.budget.wait} [{@code enricher_budget_wait_seconds}]</td>
  *       <td>time a reservation waited for in-flight calls, by pipeline, tenant and {@code
  *       outcome} (granted, denied)</td></tr>
+ *   <tr><td>{@code enricher.ledger.failure.hits}</td><td>records dead-lettered with an unusable
+ *       answer stored in the ledger instead of paying again, by pipeline, tenant, model and {@code
+ *       reason}; what they would have cost is added to {@code enricher.tokens.saved} and {@code
+ *       enricher.cost.saved}</td></tr>
  * </table>
  *
  * <p>Tenant tags are bounded by {@link TenantTags}.
@@ -80,6 +84,19 @@ public final class MicrometerUsageMeter implements UsageMeter {
   public void ledgerHit(String pipeline, String tenant, String model, TokenUsage usage) {
     String t = tenants.tag(tenant);
     counter("enricher.ledger.hits", pipeline, t, model).increment();
+    counter("enricher.tokens.saved", pipeline, t, model).increment(usage.totalTokens());
+    usd("enricher.cost.saved", pipeline, t, model).increment(prices.costMicros(model, usage) / 1e6);
+  }
+
+  @Override
+  public void storedFailureHit(
+      String pipeline, String tenant, String model, String reason, TokenUsage usage) {
+    String t = tenants.tag(tenant);
+    Counter.builder("enricher.ledger.failure.hits")
+        .description("Records dead-lettered with a stored unusable answer, without a new call")
+        .tags("pipeline", pipeline, "tenant", t, "model", model, "reason", reason)
+        .register(registry)
+        .increment();
     counter("enricher.tokens.saved", pipeline, t, model).increment(usage.totalTokens());
     usd("enricher.cost.saved", pipeline, t, model).increment(prices.costMicros(model, usage) / 1e6);
   }

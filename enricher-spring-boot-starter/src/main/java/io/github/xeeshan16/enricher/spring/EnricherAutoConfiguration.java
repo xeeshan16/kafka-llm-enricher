@@ -337,7 +337,8 @@ public class EnricherAutoConfiguration {
     return new LedgeredEnricher(
         enricher,
         ledger,
-        new LedgeredEnricher.Settings(l.leaseTtl(), l.busyWait(), l.pollInterval()),
+        new LedgeredEnricher.Settings(
+            l.leaseTtl(), l.busyWait(), l.pollInterval(), l.failedAnswerTtl()),
         UsageMeter.composite(meters.orderedStream().toList()));
   }
 

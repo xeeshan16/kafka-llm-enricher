@@ -244,6 +244,47 @@ class EnrichmentProcessorTest {
   }
 
   @Test
+  void storedUnusableAnswersAreDeadLetteredAgainWithoutAnotherCall() {
+    AtomicInteger calls = new AtomicInteger();
+    LedgeredEnricher enricher =
+        new LedgeredEnricher(
+            new Enricher(
+                new FakeLlmProvider(
+                    req -> {
+                      calls.incrementAndGet();
+                      return "Sorry, I cannot help.";
+                    })),
+            ledger,
+            new LedgeredEnricher.Settings(
+                Duration.ofMinutes(1), Duration.ZERO, Duration.ofMillis(10), Duration.ofHours(1)));
+    EnrichmentProcessor processor =
+        new EnrichmentProcessor(
+            PIPELINE,
+            enricher,
+            RETRIES,
+            new EnvelopeRecordFactory(),
+            Duration.ofMillis(10),
+            Duration.ZERO,
+            CLOCK,
+            d -> sleeps.incrementAndGet());
+
+    ProducerRecord<String, String> paid = processor.process(input("{}")).getFirst();
+    // Replaying the dead letter itself into the input topic: its stale source header is replaced.
+    ProducerRecord<String, String> replayed = processor.process(consumedFrom(paid, 7)).getFirst();
+
+    assertThat(List.of(paid, replayed))
+        .extracting(ProducerRecord::topic)
+        .containsOnly("in.enricher-dlq");
+    assertThat(header(paid, EnricherHeaders.RESULT_SOURCE)).isEqualTo("provider");
+    assertThat(header(replayed, EnricherHeaders.RESULT_SOURCE)).isEqualTo("ledger");
+    assertThat(replayed.headers().headers(EnricherHeaders.RESULT_SOURCE)).hasSize(1);
+    assertThat(header(replayed, EnricherHeaders.FAILURE_REASON)).isEqualTo("INVALID_JSON");
+    assertThat(header(replayed, EnricherHeaders.FAILURE_DETAIL))
+        .isEqualTo(header(paid, EnricherHeaders.FAILURE_DETAIL));
+    assertThat(calls).hasValue(1);
+  }
+
+  @Test
   void busyKeyIsRetriedInPlaceUntilTheOtherWorkerStoresItsResult() {
     FakeLlmProvider provider = new FakeLlmProvider();
     String value = "{\"note\":\"please refund me\"}";

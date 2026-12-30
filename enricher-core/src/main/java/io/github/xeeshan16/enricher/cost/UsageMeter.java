@@ -20,6 +20,15 @@ public interface UsageMeter {
   /** A record was answered from the result ledger; {@code usage} is what the stored answer cost. */
   void ledgerHit(String pipeline, String tenant, String model, TokenUsage usage);
 
+  /**
+   * A record was answered with an unusable answer stored in the result ledger (see {@code
+   * enricher.ledger.failed-answer-ttl}) instead of paying the model again; {@code reason} is the
+   * stored failure reason and {@code usage} what the stored answer cost. Not reported through
+   * {@link #ledgerHit}.
+   */
+  default void storedFailureHit(
+      String pipeline, String tenant, String model, String reason, TokenUsage usage) {}
+
   /** A record was not sent to the model; {@code reason} is {@code rule:<name>} or over-budget. */
   void skipped(String pipeline, String tenant, String reason);
 
@@ -66,6 +75,12 @@ public interface UsageMeter {
       @Override
       public void ledgerHit(String pipeline, String tenant, String model, TokenUsage usage) {
         all.forEach(m -> m.ledgerHit(pipeline, tenant, model, usage));
+      }
+
+      @Override
+      public void storedFailureHit(
+          String pipeline, String tenant, String model, String reason, TokenUsage usage) {
+        all.forEach(m -> m.storedFailureHit(pipeline, tenant, model, reason, usage));
       }
 
       @Override

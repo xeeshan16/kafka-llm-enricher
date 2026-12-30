@@ -80,6 +80,7 @@ jobs:
           cost=$reports/io.github.xeeshan16.enricher.engine.CostControlIT-output.txt
           budget=enricher-ledger-postgres/target/failsafe-reports/io.github.xeeshan16.enricher.ledger.postgres.PostgresBudgetStoreIT-output.txt
           observability=$reports/io.github.xeeshan16.enricher.app.ObservabilityIT-output.txt
+          replay=$reports/io.github.xeeshan16.enricher.app.StoredFailureReplayIT-output.txt
           {
             if [ -f "$chaos" ]; then
               echo "### Exactly-once chaos test"
@@ -91,6 +92,12 @@ jobs:
               echo "### Concurrency, retry topics and dead-lettering"
               echo '```'
               grep -E "(concurrency|routing): " "$engine" | sed -E 's/.*((concurrency|routing): )/\1/'
+              echo '```'
+            fi
+            if [ -f "$replay" ]; then
+              echo "### Replaying dead letters with stored failures"
+              echo '```'
+              grep -E "stored-failures: " "$replay" | sed -E 's/.*(stored-failures: )/\1/'
               echo '```'
             fi
             if [ -f "$cost" ] || [ -f "$budget" ]; then

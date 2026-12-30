@@ -1,10 +1,12 @@
 package io.github.xeeshan16.enricher.kafka;
 
 import io.github.xeeshan16.enricher.engine.FailureReason;
+import io.github.xeeshan16.enricher.engine.ResultSource;
 import io.github.xeeshan16.enricher.pipeline.InputRecord;
 import io.github.xeeshan16.enricher.pipeline.PipelineDefinition;
 import java.time.Clock;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -31,7 +33,8 @@ public final class FailureRecords {
           EnricherHeaders.FAILURE_DETAIL,
           EnricherHeaders.ATTEMPTS,
           EnricherHeaders.RETRY_NOT_BEFORE,
-          EnricherHeaders.TENANT);
+          EnricherHeaders.TENANT,
+          EnricherHeaders.RESULT_SOURCE);
 
   private final PipelineDefinition pipeline;
   private final RetryTopics retryTopics;
@@ -98,6 +101,26 @@ public final class FailureRecords {
     RecordHeaders headers = headers(record, stage, reason, detail);
     return new ProducerRecord<>(
         pipeline.deadLetterTopic(), null, record.key(), record.value(), headers);
+  }
+
+  /**
+   * A dead-letter record for an unusable model answer, with {@code enricher-result-source} saying
+   * whether this delivery paid for the answer ({@link ResultSource#PROVIDER}) or read a stored
+   * failure ({@link ResultSource#LEDGER}).
+   */
+  public ProducerRecord<String, String> deadLetter(
+      ConsumerRecord<String, String> record,
+      int stage,
+      FailureReason reason,
+      String detail,
+      ResultSource source) {
+    ProducerRecord<String, String> deadLetter = deadLetter(record, stage, reason, detail);
+    deadLetter
+        .headers()
+        .add(
+            EnricherHeaders.RESULT_SOURCE,
+            EnricherHeaders.utf8(source.name().toLowerCase(Locale.ROOT)));
+    return deadLetter;
   }
 
   /**

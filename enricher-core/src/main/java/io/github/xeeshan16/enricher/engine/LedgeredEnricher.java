@@ -13,6 +13,7 @@ import io.github.xeeshan16.enricher.ledger.LedgerBusyException;
 import io.github.xeeshan16.enricher.ledger.LedgerEntry;
 import io.github.xeeshan16.enricher.ledger.LedgerKey;
 import io.github.xeeshan16.enricher.ledger.ResultLedger;
+import io.github.xeeshan16.enricher.ledger.StoredFailure;
 import io.github.xeeshan16.enricher.llm.LlmRequest;
 import io.github.xeeshan16.enricher.llm.LlmResponse;
 import io.github.xeeshan16.enricher.llm.TokenEstimator;
@@ -34,6 +35,10 @@ import org.slf4j.LoggerFactory;
  * <p>The only window in which a duplicate paid call remains possible is a worker dying (or its
  * lease lapsing) after the provider answered but before {@link ResultLedger#complete} stored the
  * answer. Keep the lease longer than the provider timeout plus retries to keep that window small.
+ *
+ * <p>Unusable answers are not stored by default, so a dead-lettered record that is replayed pays
+ * for the model again. With {@link Settings#failedAnswerTtl()} set, the failure is kept in the
+ * ledger for that long and a replay is dead-lettered again for free (see {@link #process}).
  */
 public final class LedgeredEnricher {
 
@@ -49,8 +54,12 @@ public final class LedgeredEnricher {
    * @param busyWait how long to wait in place for another worker's lease before giving up with
    *     {@link LedgerBusyException}; keep it well below the consumer's {@code max.poll.interval.ms}
    * @param pollInterval how often to re-check a busy key while waiting
+   * @param failedAnswerTtl how long an unusable answer (invalid JSON, a schema violation, personal
+   *     data in the output) is kept in the ledger, so that the same record is dead-lettered again
+   *     without another call; {@link Duration#ZERO} stores nothing (the default)
    */
-  public record Settings(Duration leaseTtl, Duration busyWait, Duration pollInterval) {
+  public record Settings(
+      Duration leaseTtl, Duration busyWait, Duration pollInterval, Duration failedAnswerTtl) {
     public Settings {
       requirePositive(leaseTtl, "leaseTtl");
       Objects.requireNonNull(busyWait, "busyWait");
@@ -58,6 +67,25 @@ public final class LedgeredEnricher {
         throw new IllegalArgumentException("busyWait must not be negative");
       }
       requirePositive(pollInterval, "pollInterval");
+      Objects.requireNonNull(failedAnswerTtl, "failedAnswerTtl");
+      if (failedAnswerTtl.isNegative()) {
+        throw new IllegalArgumentException("failedAnswerTtl must not be negative");
+      }
+    }
+
+    /** Settings that store no failed answers. */
+    public Settings(Duration leaseTtl, Duration busyWait, Duration pollInterval) {
+      this(leaseTtl, busyWait, pollInterval, Duration.ZERO);
+    }
+
+    /** A copy that keeps unusable answers for {@code ttl}; {@link Duration#ZERO} turns it off. */
+    public Settings withFailedAnswerTtl(Duration ttl) {
+      return new Settings(leaseTtl, busyWait, pollInterval, ttl);
+    }
+
+    /** Whether unusable answers are stored. */
+    public boolean storesFailedAnswers() {
+      return failedAnswerTtl.isPositive();
     }
 
     public static Settings defaults() {
@@ -161,7 +189,9 @@ public final class LedgeredEnricher {
    *
    * <ol>
    *   <li>skip rules: a matching record is answered with a skipped envelope and never sent;
-   *   <li>result ledger: a stored answer is reused for free, whatever the budget says;
+   *   <li>result ledger: a stored answer is reused for free, whatever the budget says. So is a
+   *       stored failure, when failed answers are kept: the record comes back {@link
+   *       EnrichmentOutcome.Failed} with the stored reason and {@link ResultSource#LEDGER};
    *   <li>budget: only a call that is really going to be paid for reserves budget. When it does not
    *       fit, the record is downgraded to the fallback model (which gets its own ledger lookup),
    *       skipped, or deferred until the budget resets, as configured.
@@ -257,6 +287,9 @@ public final class LedgeredEnricher {
           return new Attempt.Done(
               new Result(fromLedger(prepared, entry), ResultSource.LEDGER, tenant));
         }
+        case Claim.Failure stored -> {
+          return new Attempt.Done(storedFailure(prepared, key, tenant, stored));
+        }
         case Claim.Acquired acquired -> {
           BudgetDecision.Granted grant = null;
           if (budgets != null) {
@@ -309,6 +342,9 @@ public final class LedgeredEnricher {
       settleQuietly(budgets, grant, response.usage());
     }
     EnrichmentOutcome outcome;
+    // False once a repair the pipeline asks for could not be made (no budget, provider failure):
+    // the failure is then not the model's last word, and is never stored.
+    boolean repairsDone = true;
     try {
       outcome = enricher.interpret(prepared, response);
       for (int i = 0;
@@ -317,6 +353,7 @@ public final class LedgeredEnricher {
         EnrichmentOutcome.Failed failed = (EnrichmentOutcome.Failed) outcome;
         LlmResponse repaired = repair(prepared, failed, key, tenant, budgets);
         if (repaired == null) {
+          repairsDone = false;
           break;
         }
         response = Enricher.combine(response, repaired);
@@ -342,10 +379,61 @@ public final class LedgeredEnricher {
         log.info("ledger key {} was completed by another worker first; publishing its result", key);
         return new Result(fromLedger(prepared, winner), ResultSource.LEDGER, tenant);
       }
+      case EnrichmentOutcome.Failed failed when repairsDone && settings.storesFailedAnswers() -> {
+        failQuietly(
+            key,
+            token,
+            new StoredFailure(
+                failed.reason().name(), failed.detail(), response.model(), response.usage()));
+        return new Result(outcome, ResultSource.PROVIDER, tenant);
+      }
       default -> {
         releaseQuietly(key, token);
         return new Result(outcome, ResultSource.PROVIDER, tenant);
       }
+    }
+  }
+
+  /**
+   * A record answered with a failure stored by an earlier delivery: dead-lettered again, with the
+   * stored reason and detail, and nothing paid. The outcome's response carries the stored model and
+   * usage but no text, because the answer itself is never stored.
+   */
+  private Result storedFailure(
+      PreparedRecord prepared, LedgerKey key, String tenant, Claim.Failure stored) {
+    StoredFailure failure = stored.failure();
+    FailureReason reason;
+    try {
+      reason = FailureReason.valueOf(failure.reason());
+    } catch (IllegalArgumentException e) {
+      // Written by a newer version with a reason this one does not know.
+      reason = FailureReason.PROCESSING_ERROR;
+    }
+    meter.storedFailureHit(
+        prepared.pipeline().name(), tenant, key.model(), failure.reason(), failure.usage());
+    log.debug(
+        "ledger key {} has a stored {} until {}; not calling the model again",
+        key,
+        failure.reason(),
+        stored.retryAfter());
+    LlmResponse response =
+        new LlmResponse("", failure.responseModel(), failure.usage(), Duration.ZERO);
+    return new Result(
+        new EnrichmentOutcome.Failed(prepared.inputHash(), reason, failure.detail(), response),
+        ResultSource.LEDGER,
+        tenant);
+  }
+
+  private void failQuietly(LedgerKey key, String token, StoredFailure failure) {
+    try {
+      ledger.fail(key, token, failure, settings.failedAnswerTtl());
+    } catch (RuntimeException e) {
+      log.warn(
+          "cannot store the {} answer for {}; releasing the lease: {}",
+          failure.reason(),
+          key,
+          e.toString());
+      releaseQuietly(key, token);
     }
   }
 

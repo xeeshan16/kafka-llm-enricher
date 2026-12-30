@@ -230,6 +230,23 @@ class EnricherAutoConfigurationTest {
   }
 
   @Test
+  void failedAnswersAreKeptOnlyWhenATtlIsSet() {
+    runner.run(
+        context ->
+            assertThat(context.getBean(LedgeredEnricher.class).settings().storesFailedAnswers())
+                .isFalse());
+    runner
+        .withPropertyValues("enricher.ledger.failed-answer-ttl=6h")
+        .run(
+            context ->
+                assertThat(context.getBean(LedgeredEnricher.class).settings().failedAnswerTtl())
+                    .isEqualTo(Duration.ofHours(6)));
+    runner
+        .withPropertyValues("enricher.ledger.failed-answer-ttl=-1s")
+        .run(context -> assertThat(context).hasFailed());
+  }
+
+  @Test
   void postgresLedgerWithoutDataSourceFailsStartup() {
     runner
         .withPropertyValues("enricher.ledger.store=postgres")
@@ -253,6 +270,7 @@ class EnricherAutoConfigurationTest {
             Duration.ofMillis(500),
             false,
             "pod-a",
+            null,
             null);
 
     assertThat(EnricherAutoConfiguration.busyBudget(ledger)).isEqualTo(Duration.ofSeconds(62));

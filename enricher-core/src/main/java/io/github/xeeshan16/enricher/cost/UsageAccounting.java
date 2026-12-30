@@ -14,7 +14,9 @@ import java.util.concurrent.atomic.LongAdder;
  * the result ledger and skip rules saved. Cheap enough to call on every record (lock-free adders).
  *
  * <p>Cost saved by a ledger hit is the price of the stored answer's usage: what a naive consumer
- * would have paid to ask the model again.
+ * would have paid to ask the model again. A stored failure answered from the ledger saves the same
+ * way: its savings are in {@code savedTokens} and {@code savedCostMicros}, and it is counted by
+ * {@link #storedFailureHits}, not in {@code ledgerHits}.
  */
 public final class UsageAccounting implements UsageMeter {
 
@@ -68,6 +70,7 @@ public final class UsageAccounting implements UsageMeter {
   private final Map<String, LongAdder> repairs = new ConcurrentHashMap<>();
   private final Map<String, LongAdder> repaired = new ConcurrentHashMap<>();
   private final Map<String, LongAdder> masked = new ConcurrentHashMap<>();
+  private final Map<String, LongAdder> failureHits = new ConcurrentHashMap<>();
 
   private final PriceTable prices;
   private final Map<Key, Counters> counters = new ConcurrentHashMap<>();
@@ -96,6 +99,24 @@ public final class UsageAccounting implements UsageMeter {
     c.ledgerHits.increment();
     c.savedTokens.add(usage.totalTokens());
     c.savedCostMicros.add(prices.costMicros(model, usage));
+  }
+
+  @Override
+  public void storedFailureHit(
+      String pipeline, String tenant, String model, String reason, TokenUsage usage) {
+    Counters c = counters(pipeline, tenant, model);
+    c.savedTokens.add(usage.totalTokens());
+    c.savedCostMicros.add(prices.costMicros(model, usage));
+    failureHits.computeIfAbsent(pipeline, k -> new LongAdder()).increment();
+  }
+
+  /**
+   * How many records of {@code pipeline} were answered with a stored failure instead of paying the
+   * model again.
+   */
+  public long storedFailureHits(String pipeline) {
+    LongAdder hits = failureHits.get(pipeline);
+    return hits == null ? 0 : hits.sum();
   }
 
   @Override

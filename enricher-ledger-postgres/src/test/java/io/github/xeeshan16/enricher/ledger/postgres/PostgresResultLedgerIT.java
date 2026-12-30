@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.xeeshan16.enricher.ledger.Claim;
 import io.github.xeeshan16.enricher.ledger.LedgerEntry;
 import io.github.xeeshan16.enricher.ledger.LedgerKey;
+import io.github.xeeshan16.enricher.ledger.StoredFailure;
 import io.github.xeeshan16.enricher.llm.TokenUsage;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -316,6 +317,110 @@ class PostgresResultLedgerIT {
                 "SELECT attempts FROM enricher_result_ledger WHERE input_hash = '"
                     + hash(abandoned)
                     + "'"))
+        .isOne();
+  }
+
+  private static final StoredFailure FAILURE =
+      new StoredFailure(
+          "INVALID_JSON", "answer contains no JSON object", "fake-1", new TokenUsage(90, 12));
+
+  @Test
+  void aStoredFailureAnswersClaimsFromEveryInstanceUntilItExpires() throws SQLException {
+    LedgerKey key = newKey();
+    PostgresResultLedger other = new PostgresResultLedger(dataSource, "it-other");
+    Claim.Acquired acquired = (Claim.Acquired) ledger.claim(key, TTL);
+
+    ledger.fail(key, acquired.token(), FAILURE, Duration.ofHours(1));
+
+    for (PostgresResultLedger instance : List.of(ledger, other)) {
+      assertThat(instance.claim(key, TTL))
+          .isInstanceOfSatisfying(
+              Claim.Failure.class,
+              stored -> {
+                assertThat(stored.failure()).isEqualTo(FAILURE);
+                assertThat(stored.retryAfter())
+                    .isBetween(
+                        Instant.now().plus(Duration.ofMinutes(59)),
+                        Instant.now().plus(Duration.ofMinutes(61)));
+              });
+    }
+    assertThat(
+            count(
+                "SELECT hits FROM enricher_result_ledger WHERE status = 'FAILED'"
+                    + " AND lease_token IS NULL AND result_json IS NULL AND input_hash = '"
+                    + hash(key)
+                    + "'"))
+        .isEqualTo(2);
+    // Releasing the old lease token does not drop the stored failure.
+    ledger.release(key, acquired.token());
+    assertThat(ledger.claim(key, TTL)).isInstanceOf(Claim.Failure.class);
+
+    execute(
+        "UPDATE enricher_result_ledger SET retry_after = clock_timestamp() - interval '1 second'"
+            + " WHERE input_hash = '"
+            + hash(key)
+            + "'");
+    assertThat(other.claim(key, TTL)).isInstanceOf(Claim.Acquired.class);
+    assertThat(ledger.claim(key, TTL)).isInstanceOf(Claim.Busy.class);
+    assertThat(
+            count(
+                "SELECT count(*) FROM enricher_result_ledger WHERE status = 'IN_FLIGHT'"
+                    + " AND failure_reason IS NULL AND retry_after IS NULL AND attempts = 2"
+                    + " AND input_hash = '"
+                    + hash(key)
+                    + "'"))
+        .isOne();
+  }
+
+  @Test
+  void onlyTheLeaseHolderStoresAFailureAndAUsableAnswerReplacesIt() {
+    LedgerKey key = newKey();
+    Claim.Acquired acquired = (Claim.Acquired) ledger.claim(key, TTL);
+
+    ledger.fail(key, "not-the-lease", FAILURE, Duration.ofHours(1));
+    assertThat(ledger.claim(key, TTL)).isInstanceOf(Claim.Busy.class);
+
+    ledger.fail(key, acquired.token(), FAILURE, Duration.ofHours(1));
+    assertThat(ledger.complete(key, ENTRY)).isEqualTo(ENTRY);
+    assertThat(ledger.claim(key, TTL)).isEqualTo(new Claim.Hit(ENTRY));
+
+    // A completed result is never turned back into a failure.
+    ledger.fail(key, acquired.token(), FAILURE, Duration.ofHours(1));
+    assertThat(ledger.claim(key, TTL)).isEqualTo(new Claim.Hit(ENTRY));
+  }
+
+  @Test
+  void purgeOfExpiredLeasesAlsoRemovesExpiredFailures() throws SQLException {
+    LedgerKey expired = newKey();
+    LedgerKey live = newKey();
+    for (LedgerKey key : List.of(expired, live)) {
+      Claim.Acquired acquired = (Claim.Acquired) ledger.claim(key, TTL);
+      ledger.fail(key, acquired.token(), FAILURE, Duration.ofHours(1));
+    }
+    execute(
+        "UPDATE enricher_result_ledger SET retry_after = now() - interval '2 days'"
+            + " WHERE input_hash = '"
+            + hash(expired)
+            + "'");
+
+    assertThat(ledger.purgeExpiredLeasesBefore(Instant.now().minus(Duration.ofDays(1))))
+        .isGreaterThanOrEqualTo(1);
+    assertThat(
+            count(
+                "SELECT count(*) FROM enricher_result_ledger WHERE input_hash = '"
+                    + hash(expired)
+                    + "'"))
+        .isZero();
+    assertThat(ledger.claim(live, TTL)).isInstanceOf(Claim.Failure.class);
+  }
+
+  @Test
+  void migrationAddsThePartialFailureIndex() throws SQLException {
+    assertThat(
+            count(
+                "SELECT count(*) FROM pg_indexes WHERE tablename = 'enricher_result_ledger'"
+                    + " AND indexname = 'enricher_result_ledger_retry_after_idx'"
+                    + " AND indexdef LIKE '%WHERE (status = ''FAILED''::text)%'"))
         .isOne();
   }
 

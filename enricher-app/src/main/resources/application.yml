@@ -128,6 +128,8 @@ enricher:
     lease-ttl: ${ENRICHER_LEDGER_LEASE_TTL:4m}
     busy-wait: 2s
     initialize-schema: ${ENRICHER_LEDGER_INIT_SCHEMA:true}
+    # Keep unusable answers this long so replayed dead letters do not pay again (0s: keep none).
+    failed-answer-ttl: ${ENRICHER_LEDGER_FAILED_ANSWER_TTL:0s}
   topics:
     create: ${ENRICHER_CREATE_TOPICS:true}
     partitions: 3

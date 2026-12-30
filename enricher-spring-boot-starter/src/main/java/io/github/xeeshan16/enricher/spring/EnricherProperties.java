@@ -80,7 +80,8 @@ public record EnricherProperties(
                 Duration.ofMillis(500),
                 true,
                 null,
-                null)
+                null,
+                Duration.ZERO)
             : ledger;
     topics = topics == null ? new Topics(false, 3, (short) 1) : topics;
     metrics = metrics == null ? new Metrics(true, 100) : metrics;
@@ -399,6 +400,10 @@ public record EnricherProperties(
    * @param initializeSchema create or upgrade the PostgreSQL table at startup
    * @param owner name stored with leases for diagnostics; defaults to the host name
    * @param retention periodic removal of old results, abandoned leases and budget windows
+   * @param failedAnswerTtl how long an unusable answer (invalid JSON, a schema violation, personal
+   *     data in the output) is kept, so that a replay of the dead-lettered record is dead-lettered
+   *     again without paying the model; {@code 0} (the default) keeps nothing. Only the failure
+   *     reason, detail, model and token counts are stored, never the answer
    */
   public record Ledger(
       @DefaultValue("auto") LedgerStore store,
@@ -408,10 +413,16 @@ public record EnricherProperties(
       @DefaultValue("500ms") Duration busyRetryInterval,
       @DefaultValue("true") boolean initializeSchema,
       String owner,
-      @DefaultValue Retention retention) {
+      @DefaultValue Retention retention,
+      @DefaultValue("0s") Duration failedAnswerTtl) {
 
     public Ledger {
       retention = retention == null ? Retention.defaults() : retention;
+      failedAnswerTtl = failedAnswerTtl == null ? Duration.ZERO : failedAnswerTtl;
+      if (failedAnswerTtl.isNegative()) {
+        throw new IllegalArgumentException(
+            "enricher.ledger.failed-answer-ttl must not be negative: " + failedAnswerTtl);
+      }
     }
   }
 

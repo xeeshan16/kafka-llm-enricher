@@ -4,6 +4,7 @@ import io.github.xeeshan16.enricher.ledger.Claim;
 import io.github.xeeshan16.enricher.ledger.LedgerEntry;
 import io.github.xeeshan16.enricher.ledger.LedgerKey;
 import io.github.xeeshan16.enricher.ledger.ResultLedger;
+import io.github.xeeshan16.enricher.ledger.StoredFailure;
 import io.github.xeeshan16.enricher.llm.TokenUsage;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -25,6 +26,9 @@ import javax.sql.DataSource;
  * the database clock ({@code clock_timestamp()}), so instances with skewed clocks agree on when a
  * lease lapses.
  *
+ * <p>Unusable answers stored with {@link #fail} are {@code FAILED} rows that hold the failure's
+ * classification and usage, never the answer text, until {@code retry_after}.
+ *
  * <p>Run {@link LedgerSchema#migrate} (or the starter's {@code enricher.ledger.initialize-schema})
  * once to create the table.
  */
@@ -37,11 +41,17 @@ public final class PostgresResultLedger implements ResultLedger {
            lease_token, lease_owner, lease_expires_at, attempts)
       VALUES (?, ?, ?, ?, 'IN_FLIGHT', ?, ?, clock_timestamp() + make_interval(secs => ?), 1)
       ON CONFLICT (pipeline, prompt_version, model, input_hash) DO UPDATE
-          SET lease_token = EXCLUDED.lease_token,
+          SET status = 'IN_FLIGHT',
+              lease_token = EXCLUDED.lease_token,
               lease_owner = EXCLUDED.lease_owner,
               lease_expires_at = EXCLUDED.lease_expires_at,
-              attempts = l.attempts + 1
-          WHERE l.status = 'IN_FLIGHT' AND l.lease_expires_at <= clock_timestamp()
+              attempts = l.attempts + 1,
+              failure_reason = NULL,
+              failure_detail = NULL,
+              failed_at = NULL,
+              retry_after = NULL
+          WHERE (l.status = 'IN_FLIGHT' AND l.lease_expires_at <= clock_timestamp())
+             OR (l.status = 'FAILED' AND l.retry_after <= clock_timestamp())
       RETURNING l.lease_token
       """;
 
@@ -52,6 +62,35 @@ public final class PostgresResultLedger implements ResultLedger {
        WHERE pipeline = ? AND prompt_version = ? AND model = ? AND input_hash = ?
          AND status = 'COMPLETED'
       RETURNING result_json, response_model, input_tokens, output_tokens
+      """;
+
+  private static final String FAILURE_HIT =
+      """
+      UPDATE enricher_result_ledger
+         SET hits = hits + 1, last_hit_at = clock_timestamp()
+       WHERE pipeline = ? AND prompt_version = ? AND model = ? AND input_hash = ?
+         AND status = 'FAILED' AND retry_after > clock_timestamp()
+      RETURNING failure_reason, failure_detail, response_model, input_tokens, output_tokens,
+                retry_after
+      """;
+
+  // Only the lease holder may store a failure, and never over a completed result.
+  private static final String FAIL =
+      """
+      UPDATE enricher_result_ledger
+         SET status = 'FAILED',
+             failure_reason = ?,
+             failure_detail = ?,
+             response_model = ?,
+             input_tokens = ?,
+             output_tokens = ?,
+             failed_at = clock_timestamp(),
+             retry_after = clock_timestamp() + make_interval(secs => ?),
+             lease_token = NULL,
+             lease_owner = NULL,
+             lease_expires_at = NULL
+       WHERE pipeline = ? AND prompt_version = ? AND model = ? AND input_hash = ?
+         AND status = 'IN_FLIGHT' AND lease_token = ?
       """;
 
   private static final String LEASE =
@@ -76,8 +115,12 @@ public final class PostgresResultLedger implements ResultLedger {
               completed_at = EXCLUDED.completed_at,
               lease_token = NULL,
               lease_owner = NULL,
-              lease_expires_at = NULL
-          WHERE l.status = 'IN_FLIGHT'
+              lease_expires_at = NULL,
+              failure_reason = NULL,
+              failure_detail = NULL,
+              failed_at = NULL,
+              retry_after = NULL
+          WHERE l.status IN ('IN_FLIGHT', 'FAILED')
       RETURNING l.result_json
       """;
 
@@ -114,6 +157,16 @@ public final class PostgresResultLedger implements ResultLedger {
        WHERE ctid = ANY (ARRAY(
              SELECT ctid FROM enricher_result_ledger
               WHERE status = 'IN_FLIGHT' AND lease_expires_at < ?
+              LIMIT ?
+              FOR UPDATE SKIP LOCKED))
+      """;
+
+  private static final String PURGE_EXPIRED_FAILURES =
+      """
+      DELETE FROM enricher_result_ledger
+       WHERE ctid = ANY (ARRAY(
+             SELECT ctid FROM enricher_result_ledger
+              WHERE status = 'FAILED' AND retry_after < ?
               LIMIT ?
               FOR UPDATE SKIP LOCKED))
       """;
@@ -171,6 +224,10 @@ public final class PostgresResultLedger implements ResultLedger {
         if (stored != null) {
           return new Claim.Hit(stored);
         }
+        Claim.Failure failure = failure(c, key);
+        if (failure != null) {
+          return failure;
+        }
         try (PreparedStatement ps = c.prepareStatement(LEASE)) {
           bindKey(ps, key);
           try (ResultSet rs = ps.executeQuery()) {
@@ -215,6 +272,28 @@ public final class PostgresResultLedger implements ResultLedger {
   }
 
   @Override
+  public void fail(LedgerKey key, String token, StoredFailure failure, Duration ttl) {
+    Objects.requireNonNull(failure, "failure");
+    try (Connection c = connection();
+        PreparedStatement ps = c.prepareStatement(FAIL)) {
+      ps.setString(1, failure.reason());
+      ps.setString(2, failure.detail());
+      ps.setString(3, failure.responseModel());
+      ps.setLong(4, failure.usage().inputTokens());
+      ps.setLong(5, failure.usage().outputTokens());
+      ps.setDouble(6, ttl.toMillis() / 1000.0);
+      ps.setString(7, key.pipeline());
+      ps.setString(8, key.promptVersion());
+      ps.setString(9, key.model());
+      ps.setString(10, key.inputHash());
+      ps.setString(11, token);
+      ps.executeUpdate();
+    } catch (SQLException e) {
+      throw new LedgerStoreException("cannot store the failure for ledger key " + key, e);
+    }
+  }
+
+  @Override
   public void release(LedgerKey key, String token) {
     try (Connection c = connection();
         PreparedStatement ps = c.prepareStatement(RELEASE)) {
@@ -233,7 +312,8 @@ public final class PostgresResultLedger implements ResultLedger {
 
   @Override
   public int purgeExpiredLeasesBefore(Instant expiredBefore) {
-    return purgeInBatches(PURGE_EXPIRED_LEASES, expiredBefore, "expired leases");
+    return purgeInBatches(PURGE_EXPIRED_LEASES, expiredBefore, "expired leases")
+        + purgeInBatches(PURGE_EXPIRED_FAILURES, expiredBefore, "expired failures");
   }
 
   private int purgeInBatches(String sql, Instant before, String what) {
@@ -272,6 +352,24 @@ public final class PostgresResultLedger implements ResultLedger {
         }
         return new LedgerEntry(
             rs.getString(1), rs.getString(2), new TokenUsage(rs.getLong(3), rs.getLong(4)));
+      }
+    }
+  }
+
+  private static Claim.Failure failure(Connection c, LedgerKey key) throws SQLException {
+    try (PreparedStatement ps = c.prepareStatement(FAILURE_HIT)) {
+      bindKey(ps, key);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        StoredFailure failure =
+            new StoredFailure(
+                rs.getString(1),
+                rs.getString(2),
+                rs.getString(3),
+                new TokenUsage(rs.getLong(4), rs.getLong(5)));
+        return new Claim.Failure(failure, rs.getTimestamp(6).toInstant());
       }
     }
   }

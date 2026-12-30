@@ -13,9 +13,13 @@ import java.time.Instant;
  *   <li>{@link #claim}: returns a stored result ({@link Claim.Hit}), a lease ({@link
  *       Claim.Acquired}) or tells the caller that someone else holds the lease ({@link
  *       Claim.Busy}).
- *   <li>With a lease, call the provider. On a usable answer, {@link #complete}; otherwise {@link
- *       #release} so that a later attempt can claim the key at once.
+ *   <li>With a lease, call the provider. On a usable answer, {@link #complete}. On an unusable one,
+ *       {@link #fail} to keep the failure for a while (opt-in), or {@link #release} so that a later
+ *       attempt can claim the key at once. When the call itself failed, {@link #release}.
  * </ol>
+ *
+ * <p>A stored failure is answered with {@link Claim.Failure} until it expires; then the key can be
+ * claimed again. A usable answer completed later replaces a stored failure.
  *
  * <p>Leases expire, so a worker that dies while holding one delays its key by at most the lease
  * time and never blocks it for good. {@link #complete} is idempotent and the first completed result
@@ -40,14 +44,27 @@ public interface ResultLedger {
   /** Drops the lease identified by {@code token}, if it is still held. Never throws for a lapse. */
   void release(LedgerKey key, String token);
 
+  /**
+   * Replaces the lease identified by {@code token} with {@code failure}, kept for {@code ttl}:
+   * until then, claims for {@code key} return {@link Claim.Failure} instead of a lease. Does
+   * nothing when the lease is no longer held (another worker took over or completed the key).
+   *
+   * <p>Ledgers that do not store failures release the lease instead, which is what this default
+   * does.
+   */
+  default void fail(LedgerKey key, String token, StoredFailure failure, Duration ttl) {
+    release(key, token);
+  }
+
   /** Deletes completed results older than {@code completedBefore}; returns how many. */
   int purgeCompletedBefore(Instant completedBefore);
 
   /**
    * Deletes leases that lapsed before {@code expiredBefore} and were never completed or released,
    * for example because the worker died or the release failed; returns how many. A lapsed lease
-   * already lets the next claim through, so removing it changes nothing but the table size. Ledgers
-   * that keep no leases return {@code 0}.
+   * already lets the next claim through, so removing it changes nothing but the table size. Stored
+   * failures (see {@link #fail}) that expired before {@code expiredBefore} are removed with them,
+   * for the same reason. Ledgers that keep no leases return {@code 0}.
    */
   default int purgeExpiredLeasesBefore(Instant expiredBefore) {
     return 0;
