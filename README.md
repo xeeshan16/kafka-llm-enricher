@@ -198,7 +198,7 @@ Then add an `enricher.pipelines.<name>` block to your configuration. Your existi
 For exactly-once output and a shared ledger, also:
 
 - set `spring.kafka.producer.transaction-id-prefix` to a value **unique per instance** (for example `enricher-${POD_NAME}-`) and `spring.kafka.consumer.isolation-level=read-committed`;
-- add `io.github.xeeshan16:enricher-ledger-postgres` and a `DataSource` (`spring.datasource.*`). The ledger creates its table with its own Flyway history table (`enricher_ledger_schema_history`), so it does not touch your migrations. To apply the DDL yourself, copy the migrations in [`db/enricher-ledger`](enricher-ledger-postgres/src/main/resources/db/enricher-ledger) (V1 to V3) and set `enricher.ledger.initialize-schema=false`.
+- add `io.github.xeeshan16:enricher-ledger-postgres` and a `DataSource` (`spring.datasource.*`). The ledger creates its table with its own Flyway history table (`enricher_ledger_schema_history`), so it does not touch your migrations. To apply the DDL yourself, copy the migrations in [`db/enricher-ledger`](enricher-ledger-postgres/src/main/resources/db/enricher-ledger) (V1 to V5) and set `enricher.ledger.initialize-schema=false`.
 
 With `spring-boot-starter-actuator` on your classpath you also get the metrics, the model-call and record observations (spans, with a tracing bridge) and the `enricher` health component described in [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
 
@@ -296,7 +296,7 @@ How one record flows:
 2. The value is parsed and hashed in canonical form; the tenant is resolved and skip rules are checked. A matching rule ends here: a skipped envelope, no call. The prompt is rendered from a masked copy of the event, with the injection guard in front of the system prompt.
 3. `claim` on the ledger key (pipeline, prompt version, model, input hash) returns a stored answer (no call, whatever the budget says), a lease, or "busy" (another worker is calling; wait, then retry later).
 4. With a lease, the tenant's budget reserves the worst case. If it does not fit only because calls still in flight hold their worst-case reservations (those of every replica on PostgreSQL, this instance's own on the in-memory store), the worker waits for one to settle (up to `budget.contention-wait`; another replica's settle arrives as a PostgreSQL `NOTIFY`) and asks again. If it really does not fit, the record is downgraded to the fallback model (back to step 3 with that model), skipped, or parked on `<input>.enricher-deferred` until the budget window resets.
-5. The provider call goes through the retry layer and, per attempt, the rate limiter. The answer is validated against the schema; one that is not JSON or breaks the schema gets a repair prompt (budgeted like any call), and a valid one is scanned for personal data. A usable answer is stored in the ledger before it is published, and the reservation is settled to the real usage.
+5. The provider call goes through the retry layer and, per attempt, the rate limiter. The answer is validated against the schema; one that is not JSON or breaks the schema gets a repair prompt (budgeted like any call), and a valid one is scanned for personal data. A usable answer is stored in the ledger before it is published, and the reservation is settled to the real usage. With `enricher.ledger.failed-answer-ttl` set, an answer still unusable after every repair is stored too (its reason, detail and cost, not its text), so a redriven dead letter is dead-lettered again without a call until the TTL passes.
 6. Finished records are written in offset order, and outputs plus offsets commit in one Kafka transaction per commit interval. `read_committed` consumers never see aborted attempts.
 
 | Module | Purpose |
@@ -341,6 +341,7 @@ Prometheus metrics cover records by outcome and their latency, model-call latenc
 - **Events are untrusted.** `{{event}}` is written as JSON between `<event>` markers with `<` escaped, and single fields are written as JSON literals, so event text cannot close the block or add unquoted lines to the prompt. The guard tells the model that everything in the block is data. See the [threat model](docs/THREAT-MODEL.md).
 - **Mask before the prompt, not in the envelope.** Card numbers (issuer range and Luhn checked), IBANs (mod 97 checked), emails and phone numbers become stable per-record placeholders such as `[PAN_1]` in the prompt only; the hash, skip rules and the envelope's `input` use the original event. Answers are scanned with the same detectors. See [ADR 0005](docs/adr/0005-mask-before-the-prompt-repair-after-the-answer.md).
 - **Repair, don't retry.** An answer that is not JSON or breaks the schema gets a repair prompt naming the errors, inside the same ledger lease and budget, instead of a full retry that would pay for the first call again.
+- **Stored failures are opt-in and expire.** With `enricher.ledger.failed-answer-ttl` set, an answer still unusable after every repair is kept as a `FAILED` ledger row, so redriving a dead-letter topic does not pay the model again for the same answer. Only failures that are the model's last word are stored (not provider errors, and not when a repair could not be made), only their classification is kept, and a usable answer completed later replaces them. It is off by default because a fix to the schema or guard without a prompt-version bump, or a model that answers differently on a retry, would otherwise keep its dead letter for the TTL. See [ADR 0010](docs/adr/0010-store-unusable-answers.md).
 - **Providers on the JDK HTTP client.** No SDK on the classpath; 429 and Anthropic's 529 feed the adaptive limiter with the provider's `Retry-After`, 5xx are retried, other 4xx are dead-lettered, and keys never appear in logs or errors.
 - **Own consumer loop with key lanes.** A blocking listener cannot keep slow LLM calls from stalling a partition or triggering rebalances, and Spring Kafka's async listeners do not combine with container transactions. See [ADR 0003](docs/adr/0003-own-consumer-loop-with-key-lanes.md).
 - **Cost decisions before the call, in a fixed order.** Skip rules, then the ledger (hits are free even for a tenant out of budget), then a worst-case budget reservation settled to real usage, then the over-budget action. Rate limiting runs per attempt inside the retry layer, so every 429 shrinks the concurrency limit. See [ADR 0004](docs/adr/0004-cost-controls-before-the-call.md).
@@ -372,9 +373,10 @@ Prometheus metrics cover records by outcome and their latency, model-call latenc
 | `enricher.ledger.busy-retry-interval` | `500ms` | Back-off between redeliveries of a record whose key stays busy. |
 | `enricher.ledger.initialize-schema` | `true` | Create or upgrade the ledger table at startup. |
 | `enricher.ledger.owner` | host name | Name stored with leases, for diagnostics. |
+| `enricher.ledger.failed-answer-ttl` | `0s` | How long an answer that is still unusable after every repair (invalid JSON, a schema violation, personal data under `output-pii: reject`) is kept, so a redriven dead letter is dead-lettered again without a call. Only the reason, detail, model and tokens are stored. `0s` keeps none. Env: `ENRICHER_LEDGER_FAILED_ANSWER_TTL` in the app. |
 | `enricher.ledger.retention.enabled` | `false` | Purge old ledger and budget rows on a schedule in every instance (see [Keep the ledger small](#keep-the-ledger-small)). Off by default because it deletes data. |
 | `enricher.ledger.retention.completed-results` | `30d` | Age, from when it was stored, after which a paid answer is removed; that input is paid for again if it comes back. `0` keeps results forever. |
-| `enricher.ledger.retention.expired-leases` | `1d` | Time since a lease lapsed without being completed or released (its worker died) before the row is removed. |
+| `enricher.ledger.retention.expired-leases` | `1d` | Time since a lease lapsed without being completed or released (its worker died), or since a stored failure expired, before the row is removed. |
 | `enricher.ledger.retention.budget-windows` | `400d` | Age of a budget window, from its start, after which its counters are removed. A window that may still be current is never removed. |
 | `enricher.ledger.retention.interval` / `initial-delay` | `1h` / `1m` | Pause between runs; wait before the first run. |
 | `enricher.ledger.retention.batch-size` | `1000` | Rows deleted per statement on PostgreSQL. |
@@ -578,6 +580,18 @@ All 122 calls were granted in every run of both arms. In memory, the notice reac
 | Concurrency limit at the end (started at 16) | 4 |
 | Most calls the provider served at once | 3 |
 
+#### Redriving dead letters with stored failures
+
+`StoredFailureReplayIT`, CI run [52757968850](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/52757968850) (commit `4cd0f03`, Kafka 3.8.0 and PostgreSQL 16 in Testcontainers, transactions on, `enricher.ledger.failed-answer-ttl=6h`, one repair attempt). 16 disputes: 6 that the scripted fake always answers with prose, 6 with JSON missing required fields (repair prompts included), 4 with a valid answer. Then the 12 dead letters are redriven into the input topic with their headers, and the 4 good inputs are published again.
+
+| Metric | Result |
+|---|---|
+| Pass 1: enriched / dead-lettered / provider calls | 4 / 12 (6 `INVALID_JSON`, 6 `SCHEMA_VIOLATION`) / 28 (16 first calls + 12 repairs) |
+| Redrive: enriched / dead-lettered / provider calls | 4 / 12 / 0 |
+| Redriven dead letters with the same reason and detail, marked `enricher-result-source: ledger` | 12 of 12 |
+
+With the TTL at `0s` (the default, and the behaviour before this option), the same redrive would make one call and one repair per unusable record, 24 calls here, as pass 1 did; that path is checked by `LedgeredEnricherStoredFailureTest`, not measured end to end. The fake answers deterministically, so this measures the ledger path, not how often a real model gives the same unusable answer twice.
+
 #### Masking and repair
 
 `DisputeTriagePipelineIT`, CI run [40196149410](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/40196149410) (commit `b7e36c8`): 4 disputes through the demo pipeline with its defaults (masking, guard, one repair attempt). The fake provider is scripted to answer one dispute with an object missing required fields unless the prompt is a repair, and another with prose every time. These are assertions of the test, which passed:
@@ -592,7 +606,7 @@ All 122 calls were granted in every run of both arms. In memory, the notice reac
 ## Limitations
 
 - One duplicate paid call remains possible per crash: a worker that dies after the model answered but before the answer was stored in the ledger. The next attempt pays again. The output stays exactly-once.
-- Unusable answers are not stored, so replaying a dead-lettered record calls the model again.
+- Unusable answers are not stored unless `enricher.ledger.failed-answer-ttl` is set, so by default replaying a dead-lettered record calls the model again. With it set, a failure caused by a schema or guard bug repeats for up to the TTL unless the prompt version is bumped with the fix.
 - Stored results, abandoned leases and budget counters are kept forever unless `enricher.ledger.retention.enabled=true`. With it on, an input that comes back after its result was purged is paid for again, and every instance scans for old rows each interval (no leader election).
 - Output of a partition becomes visible only when every earlier record of that partition has finished, so a stuck call delays the visibility of later results on its partition (not their processing).
 - Rate limits are per instance, not shared across replicas; give each replica its share of the key's quota.
@@ -607,7 +621,7 @@ All 122 calls were granted in every run of both arms. In memory, the notice reac
 
 ## What I'd do next
 
-- Store dead-lettered answers and add a write-ahead "answer received" marker, to remove the last duplicate-call window.
+- A write-ahead "answer received" marker, to remove the last duplicate-call window.
 - Shared rate limits across replicas.
 - An eval gate in CI: fail a prompt or model change that drops accuracy below a stored baseline for a chosen provider, on a larger, multilingual v2 dataset.
 - Publish the image to GHCR on tags, and add Avro/Protobuf input via Schema Registry.

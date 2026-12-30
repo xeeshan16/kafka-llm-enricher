@@ -9,8 +9,6 @@ by existing tests to copy from. Open a pull request against `dev` (see
 - **Retention by last use**: keep a completed result for `completed-results` after its last ledger
   hit rather than after it was stored, so inputs that keep coming back stay free. Needs an index on
   `coalesce(last_hit_at, completed_at)` and a look at what it costs every hit.
-- **Store dead-lettered answers** (opt-in) so that replaying a dead-lettered record does not pay
-  again; needs a failure state in the ledger table and a TTL.
 - **Write-ahead "answer received" marker** to close the last duplicate-call window (a worker that
   dies after the model answered but before the answer was stored).
 - **Redis ledger** for teams without PostgreSQL next to the service, behind the existing
@@ -68,6 +66,12 @@ by existing tests to copy from. Open a pull request against `dev` (see
   `scripts/build-dashboard.py`.
 
 ## Done since v0.1.0
+
+- **Stored dead-lettered answers** (unreleased): with `enricher.ledger.failed-answer-ttl` set, an
+  answer still unusable after every repair is kept as a `FAILED` ledger row (reason, detail, model,
+  tokens; never the text), so a redriven dead letter is dead-lettered again without a call until
+  the TTL passes; a usable answer completed later replaces it
+  ([ADR 0010](adr/0010-store-unusable-answers.md)).
 
 - **Release notices instead of polling** (unreleased): the statements that end a budget reservation
   send `NOTIFY` with a hash of the key and each instance listens on one connection, so a record

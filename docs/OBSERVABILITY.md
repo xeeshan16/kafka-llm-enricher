@@ -88,7 +88,8 @@ Prometheus names, as served at `/actuator/prometheus`. Every series also carries
 | Metric | Type | Tags | Meaning |
 |---|---|---|---|
 | `enricher_cost_usd_total` | counter | `pipeline`, `tenant`, `model` | Spend, priced with `enricher.pricing`. |
-| `enricher_ledger_hits_total`, `enricher_tokens_saved_total`, `enricher_cost_saved_usd_total` | counter | `pipeline`, `tenant`, `model` | Records answered from the result ledger and what the call would have cost. |
+| `enricher_ledger_hits_total`, `enricher_tokens_saved_total`, `enricher_cost_saved_usd_total` | counter | `pipeline`, `tenant`, `model` | Records answered from the result ledger and what the call would have cost. The savings include stored failures. |
+| `enricher_ledger_failure_hits_total` | counter | `pipeline`, `tenant`, `model`, `reason` | Records dead-lettered with an unusable answer stored in the ledger (`enricher.ledger.failed-answer-ttl`) instead of calling the model again. Not counted in `enricher_ledger_hits_total`. |
 | `enricher_records_skipped_total` | counter | `pipeline`, `tenant`, `reason` | Not sent to the model: `rule:<name>` or `over-budget`. |
 | `enricher_records_deferred_total`, `enricher_records_downgraded_total` | counter | `pipeline`, `tenant` (+ `from_model`, `to_model`) | Budget actions. |
 | `enricher_budget_wait_seconds` | histogram | `pipeline`, `tenant`, `outcome` (`granted`, `denied`) | How long a budget reservation waited for in-flight calls (`budget.contention-wait`) before it was granted or gave up. Reservations answered at once are not recorded, so the count is the number of real waits; `denied` waits usually last the full `contention-wait`. |

@@ -105,7 +105,9 @@ systems than the input topic.
 *Mitigations.* The envelope repeats the input on purpose (consumers need context), so the output
 topic must have the input topic's access controls. Dead-lettered records are the original bytes.
 The ledger stores validated enrichments and token usage, not prompts or inputs; its key holds only
-a SHA-256 hash of the canonical input.
+a SHA-256 hash of the canonical input. With `enricher.ledger.failed-answer-ttl` set it also keeps
+the reason and detail of unusable answers (the text of the `enricher-failure-detail` header, at
+most 1,000 characters, which can quote part of an answer), never the answer itself.
 
 *Residual risk and operator duties.* Apply the input topic's ACLs and retention to the output,
 retry, deferred and dead-letter topics, and restrict the ledger tables like the input data. An
@@ -119,7 +121,9 @@ consumer either crashes on it (poisoning the partition) or drops it silently.
 *Mitigations.* Every answer is extracted and validated against the schema. Unusable answers get
 up to `repair-attempts` (default 1, at most 2) repair prompts that name the errors; what is still
 unusable goes to the dead-letter topic with `INVALID_JSON` or `SCHEMA_VIOLATION`, the original
-record and a detail header. Unusable answers are never stored in the ledger. Repairs are budgeted
+record and a detail header. Unusable answers are stored in the ledger only with
+`enricher.ledger.failed-answer-ttl` set, and then only their classification, until the TTL passes
+(ADR 0010). Repairs are budgeted
 and metered like any call, and a failed repair keeps the original failure rather than retrying the
 whole record and paying for the first call again.
 

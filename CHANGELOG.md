@@ -51,8 +51,31 @@ All notable changes to this project are documented here. The format follows
 - `enricher.budgets.release-notifications` (default `true`) and
   `PostgresBudgetStore(DataSource, boolean)`: turn the notices off behind PgBouncer in transaction
   or statement pooling mode, where `LISTEN` receives nothing.
+- `enricher.ledger.failed-answer-ttl` (default `0s`, off): an answer still unusable after every
+  repair is kept in the ledger for that long (reason, detail, model and tokens, never the text), so
+  a redriven dead letter is dead-lettered again with the same reason and no provider call. Not
+  stored: provider errors, and failures where a repair could not be made. A usable answer completed
+  later replaces a stored failure. See ADR 0010. Measured in `StoredFailureReplayIT`: redriving 12
+  dead letters (6 prose, 6 schema violations after a repair) made 0 provider calls, against 24 for
+  the first pass of the same records.
+- `ResultLedger.fail(key, token, failure, ttl)`, a default method that releases the lease, so
+  custom ledgers keep compiling and keep the old behaviour; `StoredFailure`; `Claim.Failure`.
+  Implemented by the in-memory and PostgreSQL ledgers. PostgreSQL migration V5 adds the `FAILED`
+  status, the failure columns and a partial index on `retry_after`.
+- `LedgeredEnricher.Settings.failedAnswerTtl()` and `withFailedAnswerTtl(Duration)`; the
+  three-argument constructor still exists and stores no failures.
+- `UsageMeter.storedFailureHit` (default method), `UsageAccounting.storedFailureHits(pipeline)` and
+  the `enricher.ledger.failure.hits` counter by reason; the savings of a stored failure are added
+  to `enricher.tokens.saved` and `enricher.cost.saved`.
+- Dead letters of unusable answers carry `enricher-result-source` (`provider` or `ledger`).
 
 ### Changed
+- `Claim` has a fourth variant, `Claim.Failure`, returned only by ledgers that store failures. Code
+  that switches exhaustively over `Claim` needs a case for it.
+- Retry, deferred and dead-letter records no longer copy an `enricher-result-source` header from
+  the record they were made from, so a redriven dead letter carries only the current one.
+- `ResultLedger.purgeExpiredLeasesBefore` also removes stored failures that expired before the
+  cut-off.
 - Pipelines with a budget now wait up to 5 s for their own in-flight calls before applying the
   over-budget action. In a 16-worker simulation with a 20,000-token cap where 122 calls fit, 79
   were granted before the rest of the backlog was deferred (117 on PostgreSQL); now all 122 are.

@@ -313,3 +313,32 @@
 
 - Locally: the cost classes, `PostgresBudgetStore`, `PostgresReleaseFeed` and `PostgresBudgetStoreIT` compiled with `javac` against small stand-ins for slf4j, the pgjdbc interfaces, Testcontainers, JUnit and AssertJ; `TenantBudgetsTest` and `InMemoryBudgetStoreTest` ran under the stand-ins (29 of 30 passed; the one failure is a string assertion the stand-in does not support). The exact notifying SQL ran against a local PostgreSQL 16 through `psycopg`, with a listener receiving the notices (settle and end announced, an unknown reservation not). `google-java-format` 1.35.0 applied. Maven cannot reach Maven Central from the build workspace, so nothing ran under Maven locally.
 - In CI on `dev`: run [52113772252](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/52113772252) green on build, Error Prone, all unit and Testcontainers tests (`TenantBudgetsTest` 24, `PostgresBudgetStoreIT` 17, `LedgeredEnricherCostTest` 10, `CostControlIT` 2), format, Docker, Helm, the Ollama eval and the clean-clone quick start.
+
+## Maintenance (2026-12-30): stored failures, so redriving a dead-letter topic is free
+
+**Why:** CI was green on main in all three finished repositories, and this one had waited longest (last work 12-27). "What I'd do next" and the ROADMAP listed storing dead-lettered answers: only usable answers were kept, so every redrive of a dead-letter topic paid the model again for each record whose answer was unusable, first call and repair prompt, usually for the same answer.
+
+**Built**
+
+- Core: `StoredFailure` (reason, detail cut to 1,000 characters, model, usage), `Claim.Failure`, and `ResultLedger.fail(key, token, failure, ttl)` as a default method that releases the lease. `InMemoryResultLedger` stores failures with an expiry; `purgeExpiredLeasesBefore` also removes expired failures.
+- `LedgeredEnricher.Settings.failedAnswerTtl` (default zero). An answer still unusable after every repair is stored by the lease holder; when a repair could not be made (budget, provider error) the lease is released as before. A `Claim.Failure` comes back as `Failed` with the stored reason and detail and `ResultSource.LEDGER`, before the budget is asked.
+- PostgreSQL: migration V5 (`FAILED` status, `failure_reason`, `failure_detail`, `failed_at`, `retry_after`, a check constraint, a partial index on `retry_after`). The claim statement takes over a `FAILED` row whose `retry_after` passed (database clock); `FAIL` updates only the caller's own `IN_FLIGHT` row; `COMPLETE` replaces a `FAILED` row; expired failures are purged in batches with `SKIP LOCKED`.
+- Kafka: dead letters of unusable answers carry `enricher-result-source`; failure records no longer copy that header from the record they were made from.
+- Starter: `enricher.ledger.failed-answer-ttl` (negative values fail startup); app: `ENRICHER_LEDGER_FAILED_ANSWER_TTL`. Metrics: `UsageMeter.storedFailureHit`, `enricher.ledger.failure.hits` by reason, savings in `enricher.tokens.saved` / `enricher.cost.saved`.
+- Tests: `LedgeredEnricherStoredFailureTest` (10: off by default, replay answered from the ledger with the same reason, detail, model and usage and no text, expiry then a usable answer replacing the failure, another model is another key, a schema violation left after a repair is stored, not stored when a repair failed or had no budget, answered when the tenant is out of budget, a ledger without `fail` keeps the old behaviour, negative TTL), 5 in `InMemoryResultLedgerTest`, 4 in `PostgresResultLedgerIT` (seen by another instance until it expires, then claimable with the failure columns cleared; only the lease holder stores, a usable answer replaces it, never over a completed result; purge; the index), `EnrichmentProcessorTest` (redriving a dead letter: `ledger` source, one header, same reason and detail, one call), `CompositeUsageMeterTest`, `EnricherAutoConfigurationTest`, `EnricherObservabilityAutoConfigurationTest`, and the end-to-end `StoredFailureReplayIT`.
+- Docs: [ADR 0010](adr/0010-store-unusable-answers.md), README (how it works, trade-off, configuration row, measured section, limitation), OBSERVABILITY, THREAT-MODEL (T4, T5), CHANGELOG, ROADMAP.
+
+**Measured** (CI run [52757968850](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/52757968850), `StoredFailureReplayIT`, real Kafka and PostgreSQL, scripted fake provider)
+
+- 16 records (6 prose answers, 6 schema violations, 4 valid): pass 1 made 28 provider calls and dead-lettered 12. Redriving the 12 dead letters and republishing the 4 good inputs made 0 calls; all 12 came back dead-lettered with the same reason and detail, marked `ledger`.
+- Not measured end to end: the same redrive with the TTL at 0. By construction (and in the unit test) it pays one call and one repair per unusable record again, 24 here.
+
+**Found while building**
+
+- `Claim` is a sealed interface, and the concurrent-claim test switched over it exhaustively, so adding a variant broke compilation there; it would break any outside code that does the same. Recorded in the CHANGELOG under "Changed".
+- Two compile errors reached `dev` and were fixed forward there (a switch guard reading a reassigned local; a pattern variable name already in scope), because only the ledger and cost classes could be compiled locally.
+
+**Verified**
+
+- Locally: the ledger and cost classes and `PostgresResultLedger` compiled with `javac` (`-Xlint:all`, no warnings) against a stand-in for slf4j, and `InMemoryResultLedgerTest` ran under small stand-ins for JUnit and AssertJ (13 of 13 passed). Migrations V1 to V5 applied to a local PostgreSQL 16, and the exact statements from `PostgresResultLedger` ran through `psycopg`: claim, wrong-token `FAIL` ignored, failure claim with hits counted, release leaving the failure, takeover after expiry with the columns cleared, `COMPLETE` over a failure, no `FAIL` over a result, purge using the partial index. `google-java-format` 1.35.0 applied. Maven cannot reach Maven Central from the build workspace, so nothing ran under Maven locally.
+- In CI on `dev`: run [52757968850](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/52757968850) for `4cd0f03`, all six jobs green: build with Error Prone and every unit and Testcontainers test (core 192, `PostgresResultLedgerIT` 18, `EnrichmentProcessorTest` 10, `EnricherAutoConfigurationTest` 33, `StoredFailureReplayIT` 1), format, Docker and compose smoke test, Helm, the Ollama eval and the clean-clone quick start.
