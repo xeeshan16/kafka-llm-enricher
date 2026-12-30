@@ -177,6 +177,7 @@ class PostgresResultLedgerIT {
           case Claim.Acquired a -> acquired++;
           case Claim.Busy b -> busy++;
           case Claim.Hit h -> throw new AssertionError("nothing was completed yet");
+          case Claim.Failure f -> throw new AssertionError("no failure was stored");
         }
       }
       assertThat(acquired).isOne();
