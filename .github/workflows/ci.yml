@@ -66,6 +66,9 @@ jobs:
           docker version
           echo "api.version=1.44" > ~/.docker-java.properties
       - name: Compile (Error Prone), unit and integration tests (Testcontainers), coverage
+        env:
+          # The eval gate: the fake's answers must not be worse than the stored baseline's.
+          EVAL_BASELINE: enricher-app/src/test/resources/eval/baselines/fake.json
         run: ./mvnw -B -ntp -Dspotless.check.skip=true verify
       - name: Coverage summary
         if: always()
@@ -194,6 +197,7 @@ jobs:
           ENRICHER_OPENAI_BASE_URL: http://localhost:11434/v1
           ENRICHER_DISPUTE_MODEL: ${{ env.EVAL_MODEL }}
           EVAL_PROMPT: ${{ inputs.eval-prompt || 'guideline' }}
+          EVAL_BASELINE: enricher-app/src/test/resources/eval/baselines/ollama-qwen2.5-0.5b.json
           ENRICHER_MAX_IN_FLIGHT: "4"
           ENRICHER_CALL_TIMEOUT: 120s
           ENRICHER_PROVIDER_REQUEST_TIMEOUT: 120s
