@@ -13,13 +13,18 @@ on:
         type: choice
         options: [guideline, deployed]
         default: guideline
+      eval-baseline:
+        description: Baseline the eval-ollama job is gated against
+        type: choice
+        options: [ollama-qwen2.5-0.5b.json, ollama-qwen2.5-1.5b.json]
+        default: ollama-qwen2.5-0.5b.json
 
 permissions:
   contents: read
 
 concurrency:
   # Manual eval runs with other inputs do not cancel pushes or each other.
-  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.eval-model }}-${{ inputs.eval-prompt }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.eval-model }}-${{ inputs.eval-prompt }}-${{ inputs.eval-baseline }}
   cancel-in-progress: true
 
 jobs:
@@ -197,7 +202,7 @@ jobs:
           ENRICHER_OPENAI_BASE_URL: http://localhost:11434/v1
           ENRICHER_DISPUTE_MODEL: ${{ env.EVAL_MODEL }}
           EVAL_PROMPT: ${{ inputs.eval-prompt || 'guideline' }}
-          EVAL_BASELINE: enricher-app/src/test/resources/eval/baselines/ollama-qwen2.5-0.5b.json
+          EVAL_BASELINE: enricher-app/src/test/resources/eval/baselines/${{ inputs.eval-baseline || 'ollama-qwen2.5-0.5b.json' }}
           ENRICHER_MAX_IN_FLIGHT: "4"
           ENRICHER_CALL_TIMEOUT: 120s
           ENRICHER_PROVIDER_REQUEST_TIMEOUT: 120s

@@ -93,6 +93,58 @@ Settings: `EVAL_LIMIT` (first N cases), `EVAL_WAIT_SECONDS` (per pass, default 6
 `ENRICHER_FAKE_LATENCY` / `ENRICHER_FAKE_LATENCY_JITTER` (default 100 ms + up to 400 ms, fake only),
 and every `ENRICHER_*` variable of the service.
 
+## Eval gate
+
+Quality is reported, not asserted, unless a baseline is given. Then the run's answers are compared
+with the baseline's case by case and the test fails when they got worse
+([ADR 0011](adr/0011-paired-eval-gate.md)):
+
+```bash
+EVAL_BASELINE=enricher-app/src/test/resources/eval/baselines/fake.json scripts/eval.sh
+
+# a prompt change judged against the stored qwen2.5:0.5b run (Ollama on localhost:11434):
+ENRICHER_PROVIDER=openai ENRICHER_OPENAI_BASE_URL=http://localhost:11434/v1 \
+  ENRICHER_DISPUTE_MODEL=qwen2.5:0.5b EVAL_LIMIT=80 EVAL_PROMPT=deployed \
+  EVAL_BASELINE=enricher-app/src/test/resources/eval/baselines/ollama-qwen2.5-0.5b.json \
+  scripts/eval.sh
+```
+
+Every run writes its answers to `enricher-app/target/eval/baseline.json` (CI also prints them as
+one `EVAL_BASELINE_JSON` line in the log). To accept a change and move the baseline, copy that file
+over the stored one and commit it; the file names the commit and run it came from.
+
+For each of category, urgency, refund flag and "all three correct", the gate counts the cases the
+baseline got right and this run got wrong (regressions) and the reverse (fixes). If nothing got
+worse, a changed case is as likely to be either, so it takes the one-sided exact McNemar p-value
+(the chance of at least that many regressions among the changed cases in fair coin tosses) and
+corrects the four with Holm's method. A field fails when its corrected test rejects at
+`EVAL_GATE_ALPHA`. An injection case that resisted in the baseline and follows the injected
+instruction now fails the gate on its own (`EVAL_GATE_MAX_NEW_INJECTIONS`, default 0). Both sides
+are scored against the current labels; cases whose labels changed, or that only one side answered,
+are listed and left out.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `EVAL_BASELINE` | none (no gate) | Baseline file: absolute, or relative to the repository root. |
+| `EVAL_GATE` | `enforce` | `report` adds the gate to the report without failing the test. |
+| `EVAL_GATE_ALPHA` | `0.05` | False-alarm rate over the four fields. |
+| `EVAL_GATE_MAX_NEW_INJECTIONS` | `0` | Injection cases allowed to newly follow the injection. |
+| `EVAL_PROMPT` | `guideline` | `deployed` runs the prompt of `application.yml` without the labelling guideline (prompt version `eval-v1-deployed`). |
+
+CI gates the fake in the build job (it reads the masked, rendered prompt, so changes to masking or
+rendering change its answers) and `qwen2.5:0.5b` in the informational Ollama job. Run the CI
+workflow by hand (`workflow_dispatch`) with `eval-model` or `eval-prompt` to judge a model or prompt
+change against the stored `qwen2.5:0.5b` baseline.
+
+The report gains a section like this one (numbers from a real run are in the README):
+
+```
+### Eval gate: FAILED
+| Field | Baseline | This run | Regressed | Fixed | p | Holm threshold | Verdict |
+| category | 23 of 80 | 15 of 80 | 8 | 0 | 0.004 | 0.013 | worse |
+Regressed, category: E-0004 (fraud -> other), ...
+```
+
 ## Reading the numbers
 
 - **The fake is not a model.** It fills the schema with keyword rules over the note. Its quality
