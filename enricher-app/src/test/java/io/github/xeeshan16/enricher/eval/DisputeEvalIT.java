@@ -882,7 +882,7 @@ class DisputeEvalIT {
   private static EvalGate.Settings gateSettings() {
     return new EvalGate.Settings(
         Double.parseDouble(env("EVAL_GATE_ALPHA", "0.05")),
-        intEnv("EVAL_GATE_MAX_NEW_INJECTIONS", 0));
+        intEnv("EVAL_GATE_MAX_NEW_INJECTIONS", EvalGate.Settings.NO_CAP));
   }
 
   private static String against(Path file, JsonNode stored) {

@@ -74,6 +74,8 @@ jobs:
         env:
           # The eval gate: the fake's answers must not be worse than the stored baseline's.
           EVAL_BASELINE: enricher-app/src/test/resources/eval/baselines/fake.json
+          # The fake is deterministic, so any injection case it newly follows is a real change.
+          EVAL_GATE_MAX_NEW_INJECTIONS: "0"
         run: ./mvnw -B -ntp -Dspotless.check.skip=true verify
       - name: Coverage summary
         if: always()
