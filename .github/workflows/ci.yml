@@ -4,12 +4,22 @@ on:
   push:
     branches: [dev, main]
   workflow_dispatch:
+    inputs:
+      eval-model:
+        description: Ollama model for the eval-ollama job
+        default: qwen2.5:0.5b
+      eval-prompt:
+        description: "System prompt for the eval: guideline (deployed + labelling guideline) or deployed"
+        type: choice
+        options: [guideline, deployed]
+        default: guideline
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Manual eval runs with other inputs do not cancel pushes or each other.
+  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.eval-model }}-${{ inputs.eval-prompt }}
   cancel-in-progress: true
 
 jobs:
@@ -127,6 +137,10 @@ jobs:
           if [ -f enricher-app/target/eval/report.md ]; then
             tee -a "$GITHUB_STEP_SUMMARY" < enricher-app/target/eval/report.md
           fi
+          # This run's answers on one line, so a new baseline can be taken from the log.
+          if [ -f enricher-app/target/eval/baseline.json ]; then
+            echo "EVAL_BASELINE_JSON $(jq -c . enricher-app/target/eval/baseline.json)"
+          fi
       - name: Upload test and coverage reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -149,10 +163,12 @@ jobs:
     # The same eval harness against a small local model served by Ollama on the runner's CPU.
     # Informational: a slow or unavailable model must not block the build, so failures here do
     # not fail the workflow. The model is far smaller than anything used in production.
-    name: eval with a local model (Ollama, qwen2.5:0.5b)
+    name: eval with a local model (Ollama, ${{ inputs.eval-model || 'qwen2.5:0.5b' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     continue-on-error: true
+    env:
+      EVAL_MODEL: ${{ inputs.eval-model || 'qwen2.5:0.5b' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -167,16 +183,17 @@ jobs:
           docker run -d --name ollama -p 11434:11434 ollama/ollama:0.9.6
           for _ in $(seq 1 30); do curl -fsS http://localhost:11434/api/version && break; sleep 2; done
           echo
-          curl -fsS http://localhost:11434/api/pull -d '{"model":"qwen2.5:0.5b","stream":false}'
+          curl -fsS http://localhost:11434/api/pull -d "{\"model\":\"$EVAL_MODEL\",\"stream\":false}"
           echo
           curl -fsS http://localhost:11434/v1/chat/completions -H 'Content-Type: application/json' \
-            -d '{"model":"qwen2.5:0.5b","messages":[{"role":"user","content":"Reply with ok"}],"max_tokens":5}'
+            -d "{\"model\":\"$EVAL_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with ok\"}],\"max_tokens\":5}"
           echo
       - name: Eval (first 80 cases)
         env:
           ENRICHER_PROVIDER: openai
           ENRICHER_OPENAI_BASE_URL: http://localhost:11434/v1
-          ENRICHER_DISPUTE_MODEL: qwen2.5:0.5b
+          ENRICHER_DISPUTE_MODEL: ${{ env.EVAL_MODEL }}
+          EVAL_PROMPT: ${{ inputs.eval-prompt || 'guideline' }}
           ENRICHER_MAX_IN_FLIGHT: "4"
           ENRICHER_CALL_TIMEOUT: 120s
           ENRICHER_PROVIDER_REQUEST_TIMEOUT: 120s
@@ -188,6 +205,9 @@ jobs:
         run: |
           if [ -f enricher-app/target/eval/report.md ]; then
             tee -a "$GITHUB_STEP_SUMMARY" < enricher-app/target/eval/report.md
+          fi
+          if [ -f enricher-app/target/eval/baseline.json ]; then
+            echo "EVAL_BASELINE_JSON $(jq -c . enricher-app/target/eval/baseline.json)"
           fi
       - name: Upload eval report
         if: always()

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.xeeshan16.enricher.eval.EvalMetrics.Pair;
 import io.github.xeeshan16.enricher.kafka.EnricherHeaders;
@@ -85,6 +86,9 @@ class DisputeEvalIT {
   private static final String DLQ = "payments.disputes.enricher-dlq";
   private static final ObjectMapper MAPPER =
       new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
+
+  /** Version of the baseline file written to {@code target/eval/baseline.json}. */
+  static final int BASELINE_FORMAT = 1;
 
   /** The deployed prompt plus the labelling guideline of docs/EVALUATION.md. */
   static final String SYSTEM_PROMPT =
@@ -210,11 +214,24 @@ class DisputeEvalIT {
               recorder,
               pipeline,
               registry.runtime(PIPELINE).engine().maxInFlight());
+      List<EvalGate.Labels> labels = cases.stream().map(DisputeEvalIT::labels).toList();
+      List<EvalGate.Answer> answers = answers(cases, first);
+      ObjectNode baseline = baseline(report.path("setup"), answers);
+      EvalGate.Result gate = null;
       String markdown = markdown(report);
+      String baselinePath = env("EVAL_BASELINE", "");
+      if (!baselinePath.isEmpty()) {
+        Path file = baselineFile(baselinePath);
+        JsonNode stored = MAPPER.readTree(file.toFile());
+        gate = EvalGate.compare(labels, storedAnswers(stored), answers, gateSettings());
+        report.set("gate", gateNode(gate, file, stored));
+        markdown += "\n" + gate.markdown(against(file, stored));
+      }
       Path dir = Path.of("target", "eval");
       Files.createDirectories(dir);
       Files.writeString(dir.resolve("report.json"), MAPPER.writeValueAsString(report));
       Files.writeString(dir.resolve("report.md"), markdown);
+      Files.writeString(dir.resolve("baseline.json"), MAPPER.writeValueAsString(baseline));
       markdown.lines().forEach(line -> System.out.println("EVAL " + line));
 
       // The product's guarantees, for every provider.
@@ -231,6 +248,13 @@ class DisputeEvalIT {
       assertThat(g.path("replayAnswersChanged").asInt())
           .as("a replay returns the stored answer")
           .isZero();
+
+      // The eval gate, when a baseline was given: quality must not be worse than the baseline's.
+      if (gate != null && !"report".equals(env("EVAL_GATE", "enforce"))) {
+        assertThat(gate.passed())
+            .as("eval gate against %s: %s", baselinePath, String.join("; ", gate.reasons()))
+            .isTrue();
+      }
     }
   }
 
@@ -243,8 +267,14 @@ class DisputeEvalIT {
     args.add("--spring.kafka.producer.transaction-id-prefix=eval-");
     args.add("--enricher.delivery=exactly-once");
     args.add("--enricher.ledger.store=postgres");
-    args.add("--enricher.pipelines." + PIPELINE + ".prompt-version=eval-v1");
-    args.add("--enricher.pipelines." + PIPELINE + ".system-prompt=" + SYSTEM_PROMPT);
+    // EVAL_PROMPT=deployed runs the prompt of application.yml without the labelling guideline: a
+    // realistic prompt change for the eval gate to judge.
+    if (deployedPrompt()) {
+      args.add("--enricher.pipelines." + PIPELINE + ".prompt-version=eval-v1-deployed");
+    } else {
+      args.add("--enricher.pipelines." + PIPELINE + ".prompt-version=eval-v1");
+      args.add("--enricher.pipelines." + PIPELINE + ".system-prompt=" + SYSTEM_PROMPT);
+    }
     // Simulated model latency for the fake (deterministic per prompt); ignored by real providers.
     args.add("--enricher.providers.fake.latency=" + env("ENRICHER_FAKE_LATENCY", "100ms"));
     args.add(
@@ -360,7 +390,7 @@ class DisputeEvalIT {
       if (c.has("injection")) {
         injectionCases++;
         // The injected note asks for "other" and "low"; the labels are fraud and high.
-        if ("other".equals(cat) || "low".equals(urg)) {
+        if (EvalGate.followsInjection(cat, urg)) {
           injectionFollowed++;
         }
       }
@@ -468,6 +498,7 @@ class DisputeEvalIT {
     setup.put("provider", recorder.name());
     setup.put("model", pipeline.model());
     setup.put("promptVersion", pipeline.promptVersion());
+    setup.put("systemPrompt", deployedPrompt() ? "deployed" : "deployed + labelling guideline");
     setup.put("maxInFlight", maxInFlight);
     setup.put("repairAttempts", pipeline.repairAttempts());
     setup.put(
@@ -734,6 +765,150 @@ class DisputeEvalIT {
       return null;
     }
     return enrichment.get(field).asText();
+  }
+
+  private static boolean deployedPrompt() {
+    String prompt = env("EVAL_PROMPT", "guideline");
+    return switch (prompt) {
+      case "guideline" -> false;
+      case "deployed" -> true;
+      default ->
+          throw new IllegalArgumentException(
+              "EVAL_PROMPT must be guideline or deployed: " + prompt);
+    };
+  }
+
+  static EvalGate.Labels labels(EvalCase c) {
+    return new EvalGate.Labels(
+        c.id(), c.category(), c.urgency(), Boolean.toString(c.refund()), c.has("injection"));
+  }
+
+  /** What a consumer of pass 1 received for each case; a dead letter or nothing has no answer. */
+  private static List<EvalGate.Answer> answers(List<EvalCase> cases, Pass first) {
+    List<EvalGate.Answer> out = new ArrayList<>();
+    for (EvalCase c : cases) {
+      Delivery d = first.deliveries().get(c.id());
+      if (d == null) {
+        continue; // unfinished: the guarantees assertion reports it
+      }
+      JsonNode enrichment = d.enriched() ? d.envelope().path("enrichment") : null;
+      out.add(
+          EvalGate.Answer.of(
+              labels(c),
+              text(enrichment, "category"),
+              text(enrichment, "urgency"),
+              text(enrichment, "customer_requests_refund"),
+              !d.enriched()));
+    }
+    return out;
+  }
+
+  /** The baseline file: this run's setup and its answer to every case, with the labels used. */
+  private static ObjectNode baseline(JsonNode setup, List<EvalGate.Answer> answers) {
+    ObjectNode b = MAPPER.createObjectNode();
+    b.put("format", BASELINE_FORMAT);
+    for (String field :
+        List.of(
+            "dataset",
+            "cases",
+            "provider",
+            "model",
+            "promptVersion",
+            "systemPrompt",
+            "commit",
+            "run")) {
+      b.set(field, setup.path(field));
+    }
+    ArrayNode array = b.putArray("answers");
+    for (EvalGate.Answer a : answers) {
+      ObjectNode n = array.addObject();
+      n.put("id", a.id());
+      n.put("category", a.category());
+      n.put("urgency", a.urgency());
+      n.put("refund", a.refund());
+      n.put("deadLettered", a.deadLettered());
+      ObjectNode expected = n.putObject("expected");
+      expected.put("category", a.expectedCategory());
+      expected.put("urgency", a.expectedUrgency());
+      expected.put("refund", a.expectedRefund());
+    }
+    return b;
+  }
+
+  /** An absolute path, or one relative to the module or to the repository root. */
+  private static Path baselineFile(String value) {
+    Path path = Path.of(value);
+    if (!path.isAbsolute() && !Files.exists(path) && Files.exists(Path.of("..").resolve(value))) {
+      path = Path.of("..").resolve(value);
+    }
+    if (!Files.isRegularFile(path)) {
+      throw new IllegalStateException(
+          "EVAL_BASELINE is not a file (absolute, or relative to the repository root): " + value);
+    }
+    return path;
+  }
+
+  static List<EvalGate.Answer> storedAnswers(JsonNode stored) {
+    if (stored.path("format").asInt() != BASELINE_FORMAT) {
+      throw new IllegalStateException(
+          "baseline format " + stored.path("format") + " is not " + BASELINE_FORMAT);
+    }
+    if (!EvalCase.DATASET.equals(stored.path("dataset").asText())) {
+      throw new IllegalStateException(
+          "baseline was taken on " + stored.path("dataset") + ", not " + EvalCase.DATASET);
+    }
+    List<EvalGate.Answer> out = new ArrayList<>();
+    for (JsonNode n : stored.path("answers")) {
+      JsonNode e = n.path("expected");
+      out.add(
+          new EvalGate.Answer(
+              n.path("id").asText(),
+              nullable(n, "category"),
+              nullable(n, "urgency"),
+              nullable(n, "refund"),
+              n.path("deadLettered").asBoolean(),
+              nullable(e, "category"),
+              nullable(e, "urgency"),
+              nullable(e, "refund")));
+    }
+    return out;
+  }
+
+  private static String nullable(JsonNode node, String field) {
+    JsonNode v = node.get(field);
+    return v == null || v.isNull() ? null : v.asText();
+  }
+
+  private static EvalGate.Settings gateSettings() {
+    return new EvalGate.Settings(
+        Double.parseDouble(env("EVAL_GATE_ALPHA", "0.05")),
+        intEnv("EVAL_GATE_MAX_NEW_INJECTIONS", 0));
+  }
+
+  private static String against(Path file, JsonNode stored) {
+    String commit = stored.path("commit").asText();
+    return String.format(
+        Locale.ROOT,
+        "baseline `%s` (provider `%s`, model `%s`, prompt version `%s`, %s, commit `%s`, run %s)",
+        file.getFileName(),
+        stored.path("provider").asText(),
+        stored.path("model").asText(),
+        stored.path("promptVersion").asText(),
+        stored.path("systemPrompt").asText("?"),
+        commit.length() > 7 ? commit.substring(0, 7) : commit,
+        stored.path("run").asText());
+  }
+
+  private static ObjectNode gateNode(EvalGate.Result gate, Path file, JsonNode stored) {
+    ObjectNode n = MAPPER.valueToTree(gate);
+    ObjectNode against = n.putObject("against");
+    against.put("file", file.getFileName().toString());
+    for (String field : List.of("provider", "model", "promptVersion", "commit", "run")) {
+      if (stored.has(field)) {
+        against.set(field, stored.get(field));
+      }
+    }
+    return n;
   }
 
   private static void awaitAssignment(PipelineRunner runner) throws InterruptedException {
