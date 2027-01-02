@@ -42,8 +42,9 @@ by existing tests to copy from. Open a pull request against `dev` (see
   PR)
 - **Eval dataset v2**: more categories, multilingual notes, adversarial injections that target the
   summary field; keep the generator seeded and the labels exact.
-- **Eval gates in CI**: fail the build when a prompt or model change drops accuracy below a stored
-  baseline for a chosen provider (the harness already writes `report.json`).
+- **Gate with a hosted model**: a `workflow_dispatch` job for an OpenAI-compatible hosted model
+  (secret-gated, all 240 cases), with its own stored baseline. The gate itself exists (see below);
+  only a CPU model runs in CI today.
 - **Semantic cache** (opt-in): answer near-duplicate events from the ledger by embedding similarity,
   with the hit threshold reported by the eval harness. `EmbeddingProvider` exists for this.
 
@@ -66,6 +67,11 @@ by existing tests to copy from. Open a pull request against `dev` (see
   `scripts/build-dashboard.py`.
 
 ## Done since v0.1.0
+
+- **Eval gate** (unreleased): with `EVAL_BASELINE` set, the eval compares its answers with a stored
+  run case by case (exact McNemar, Holm-corrected over five fields including injection
+  resistance) and fails when quality got worse; CI gates the fake in the build
+  job and a local model in the Ollama job ([ADR 0011](adr/0011-paired-eval-gate.md)).
 
 - **Stored dead-lettered answers** (unreleased): with `enricher.ledger.failed-answer-ttl` set, an
   answer still unusable after every repair is kept as a `FAILED` ledger row (reason, detail, model,

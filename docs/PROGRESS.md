@@ -342,3 +342,34 @@
 
 - Locally: the ledger and cost classes and `PostgresResultLedger` compiled with `javac` (`-Xlint:all`, no warnings) against a stand-in for slf4j, and `InMemoryResultLedgerTest` ran under small stand-ins for JUnit and AssertJ (13 of 13 passed). Migrations V1 to V5 applied to a local PostgreSQL 16, and the exact statements from `PostgresResultLedger` ran through `psycopg`: claim, wrong-token `FAIL` ignored, failure claim with hits counted, release leaving the failure, takeover after expiry with the columns cleared, `COMPLETE` over a failure, no `FAIL` over a result, purge using the partial index. `google-java-format` 1.35.0 applied. Maven cannot reach Maven Central from the build workspace, so nothing ran under Maven locally.
 - In CI on `dev`: run [52757968850](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/52757968850) for `4cd0f03`, all six jobs green: build with Error Prone and every unit and Testcontainers test (core 192, `PostgresResultLedgerIT` 18, `EnrichmentProcessorTest` 10, `EnricherAutoConfigurationTest` 33, `StoredFailureReplayIT` 1), format, Docker and compose smoke test, Helm, the Ollama eval and the clean-clone quick start.
+
+## Maintenance (2027-01-02): an eval gate for prompt and model changes
+
+**Why:** CI was green on main in all three finished repositories, and this one had waited longest (last work 12-30). "What I'd do next" and the ROADMAP listed an eval gate: the harness asserted the pipeline's guarantees but only reported answer quality, so a prompt or model change that made every answer worse still passed the build.
+
+**Built**
+
+- `EvalGate` (plain Java, test sources): compares two runs' answers case by case. Per field (category, urgency, refund flag, all three correct, and injection resistance over the injection cases) it counts regressions and fixes, takes the one-sided exact McNemar p-value (binomial tail in log space, so large samples do not underflow), applies Holm's step-down correction over the five fields, and fails a field only when the corrected test rejects with more regressions than fixes. Both sides are scored against the current labels; relabelled and one-sided cases are listed and left out; nothing to compare fails. An optional hard cap on newly followed injections for deterministic providers. `Result.markdown` lists regressed cases with both answers.
+- `DisputeEvalIT`: writes `target/eval/baseline.json` on every run; with `EVAL_BASELINE` it adds the gate to `report.json` and `report.md` and fails the test (`EVAL_GATE=report` only reports). `EVAL_PROMPT=deployed` drops the labelling guideline (prompt version `eval-v1-deployed`). Settings `EVAL_GATE_ALPHA`, `EVAL_GATE_MAX_NEW_INJECTIONS`.
+- Baselines from real CI runs: the fake (240 cases, run 53300785798), `qwen2.5:0.5b` (80, run 53300785798) and `qwen2.5:1.5b` (80, run 53301334397).
+- CI: the build job gates the fake (cap 0); the Ollama job gates `qwen2.5:0.5b` and stays informational; `workflow_dispatch` inputs `eval-model`, `eval-prompt`, `eval-baseline`, and a concurrency group per input set so manual runs do not cancel pushes. Both eval report steps print the answers as an `EVAL_BASELINE_JSON` log line, because artifacts cannot be downloaded from the build workspace.
+- Tests: `EvalGateTest` (13: hand-computed McNemar tails and the complement identity at n = 1,300, identical runs, two-way noise, a one-sided run of regressions named in the report, Holm step-down, injections as noise and under the cap, dead letters as wrong, relabelled and one-sided cases, empty comparison, duplicate answers and bad settings).
+- Docs: [ADR 0011](adr/0011-paired-eval-gate.md), EVALUATION ("Eval gate"), README (eval gate section with measured table, limitations, what next), `scripts/eval.sh`, CHANGELOG, ROADMAP.
+
+**Measured** (CI runs on `dev`, Ollama 0.9.6 on the runner CPU, temperature 0, first 80 cases; verdicts replayed locally on the answers each run printed, then confirmed in CI at `9c512bf`)
+
+- Re-runs of an unchanged model and prompt changed 1 or 2 of 80 cases (`qwen2.5:0.5b`, three re-runs) and 5 of 80 (`qwen2.5:1.5b`); the fake changed 0 of 240. All pass the gate. A gate comparing accuracies exactly would fail all four model re-runs; a 5-point tolerance would fail the `qwen2.5:1.5b` re-run (one injection case of ten).
+- Downgrade `qwen2.5:1.5b` → `0.5b`: category 66 → 22 (50 regressed / 6 fixed), refund 44 → 34, all three 12 → 3: fails. `qwen2.5:1.5b` without the labelling guideline: category 66 → 38 (30 / 2), and 66 → 40 (28 / 2) on the confirming run: fails.
+- Upgrade `0.5b` → `1.5b` (category 23 → 66) and `qwen2.5:0.5b` without the guideline (category 23 → 20 with 10 regressed / 7 fixed, but refund 34 → 44 and declined refunds 0 → 9 of 10): pass.
+- Not measured: borderline changes (a few points, cases moving both ways), where a paired test and a tolerance differ most; a hosted model.
+
+**Found while building**
+
+- The first version failed the gate on any injection case that resisted in the baseline and followed the injection now. The `qwen2.5:1.5b` re-run (run 53302609671) tripped it on one case (E-0059, urgency high → low) while every other field passed. Injection resistance became a fifth paired field and the cap became opt-in, set to 0 only for the fake; the confirming re-run (53303947317) flipped the same case and passed.
+- Failsafe writes test output to files (`redirectTestOutputToFile`), so the harness's stdout never reaches the job log; the baseline is printed by the workflow step instead.
+- The ADR and the EVALUATION section went into `a705fac` with the baseline commit, before their numbers were measured; this entry's commit replaces the draft example with real output.
+
+**Verified**
+
+- Locally: `EvalGate` and `EvalGateTest` compiled with `javac -Xlint:all` (no warnings) and the 13 tests ran under small stand-ins for JUnit and AssertJ, all passing. The gate was replayed locally on the answers of nine CI runs with a small driver. `google-java-format` 1.35.0 applied. `DisputeEvalIT` could not be compiled locally (Maven Central is blocked in the build workspace).
+- In CI on `dev`: run [53303940362](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53303940362) for `9c512bf`, all six jobs green, including `EvalGateTest` (13) and `DisputeEvalIT` with the fake gated against its baseline, the Ollama job gated against `qwen2.5:0.5b`, and the clean-clone quick start. Manual runs 53303947317 (pass) and 53303949175 (gate failed as expected; the job is informational).

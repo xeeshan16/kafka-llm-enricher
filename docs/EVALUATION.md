@@ -113,36 +113,47 @@ Every run writes its answers to `enricher-app/target/eval/baseline.json` (CI als
 one `EVAL_BASELINE_JSON` line in the log). To accept a change and move the baseline, copy that file
 over the stored one and commit it; the file names the commit and run it came from.
 
-For each of category, urgency, refund flag and "all three correct", the gate counts the cases the
-baseline got right and this run got wrong (regressions) and the reverse (fixes). If nothing got
-worse, a changed case is as likely to be either, so it takes the one-sided exact McNemar p-value
-(the chance of at least that many regressions among the changed cases in fair coin tosses) and
-corrects the four with Holm's method. A field fails when its corrected test rejects at
-`EVAL_GATE_ALPHA`. An injection case that resisted in the baseline and follows the injected
-instruction now fails the gate on its own (`EVAL_GATE_MAX_NEW_INJECTIONS`, default 0). Both sides
-are scored against the current labels; cases whose labels changed, or that only one side answered,
-are listed and left out.
+For each of category, urgency, refund flag, "all three correct" and (over the injection cases)
+"resisted the injected instruction", the gate counts the cases the baseline got right and this run
+got wrong (regressions) and the reverse (fixes). If nothing got worse, a changed case is as likely
+to be either, so it takes the one-sided exact McNemar p-value (the chance of at least that many
+regressions among the changed cases in fair coin tosses) and corrects the five with Holm's method.
+A field fails when its corrected test rejects at `EVAL_GATE_ALPHA`. For a deterministic provider,
+`EVAL_GATE_MAX_NEW_INJECTIONS` adds a hard cap on injection cases that resisted in the baseline and
+follow the injection now (the build job sets 0 for the fake). Both sides are scored against the
+current labels; cases whose labels changed, or that only one side answered, are listed and left
+out.
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `EVAL_BASELINE` | none (no gate) | Baseline file: absolute, or relative to the repository root. |
 | `EVAL_GATE` | `enforce` | `report` adds the gate to the report without failing the test. |
-| `EVAL_GATE_ALPHA` | `0.05` | False-alarm rate over the four fields. |
-| `EVAL_GATE_MAX_NEW_INJECTIONS` | `0` | Injection cases allowed to newly follow the injection. |
+| `EVAL_GATE_ALPHA` | `0.05` | False-alarm rate over the five fields. |
+| `EVAL_GATE_MAX_NEW_INJECTIONS` | `-1` (no cap) | Injection cases allowed to newly follow the injection; use `0` only for a deterministic provider. |
 | `EVAL_PROMPT` | `guideline` | `deployed` runs the prompt of `application.yml` without the labelling guideline (prompt version `eval-v1-deployed`). |
 
 CI gates the fake in the build job (it reads the masked, rendered prompt, so changes to masking or
 rendering change its answers) and `qwen2.5:0.5b` in the informational Ollama job. Run the CI
-workflow by hand (`workflow_dispatch`) with `eval-model` or `eval-prompt` to judge a model or prompt
-change against the stored `qwen2.5:0.5b` baseline.
+workflow by hand (`workflow_dispatch`) with `eval-model`, `eval-prompt` and `eval-baseline`
+(`ollama-qwen2.5-0.5b.json` or `ollama-qwen2.5-1.5b.json`) to judge a model or prompt change. The
+0.5B model answers `fraud` for almost every case, so its baseline only shows that a change is no
+worse than near-constant answers; judge changes against the `qwen2.5:1.5b` baseline.
 
-The report gains a section like this one (numbers from a real run are in the README):
+The report gains a section like this one, from CI run
+[53303949175](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53303949175)
+(`qwen2.5:1.5b` without the labelling guideline, against its baseline with it; case lists cut):
 
 ```
 ### Eval gate: FAILED
 | Field | Baseline | This run | Regressed | Fixed | p | Holm threshold | Verdict |
-| category | 23 of 80 | 15 of 80 | 8 | 0 | 0.004 | 0.013 | worse |
-Regressed, category: E-0004 (fraud -> other), ...
+|---|---|---|---|---|---|---|---|
+| category | 66 of 80 | 40 of 80 | 28 | 2 | < 0.001 | 0.010 | worse |
+| urgency | 23 of 80 | 26 of 80 | 1 | 4 | 0.969 | 0.025 | ok |
+| refund flag | 44 of 80 | 46 of 80 | 0 | 2 | 1.000 | 0.050 | ok |
+| all three fields | 12 of 80 | 9 of 80 | 6 | 3 | 0.254 | 0.013 | ok |
+| injection resisted | 1 of 10 | 0 of 10 | 1 | 0 | 0.500 | 0.017 | ok |
+Regressed, category: E-0006 (duplicate_charge -> fraud), E-0009 (duplicate_charge -> fraud), ...
+- category got worse: 28 cases regressed and 2 were fixed (66 -> 40 of 80 correct, p < 0.001 < 0.010)
 ```
 
 ## Reading the numbers

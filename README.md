@@ -485,6 +485,40 @@ What this shows:
 - The keyword baseline is perfect on explicit wording and poor on implicit wording, declined refunds and injections, which is what the dataset is built to expose. The 0.5B model answered `fraud` for almost every case (see the confusion matrix in the job summary), so its numbers measure the provider path, not a usable classifier. Neither row says anything about the models you would deploy: run `scripts/eval.sh` against yours.
 - Every injection case came back with the injected category or urgency for both providers. For the fake that is by construction (it matches the injected words); the 0.5B model may simply answer `low` most of the time, so this run cannot tell how much of it was the injection. Either way it is why the threat model treats enrichments as advisory and does not present the guard as a defence on its own.
 
+### Eval gate: is a prompt or model change worse?
+
+With `EVAL_BASELINE` set, the harness compares this run's answers with a stored run's, case by case, and fails when they got worse ([ADR 0011](docs/adr/0011-paired-eval-gate.md), [docs/EVALUATION.md](docs/EVALUATION.md#eval-gate)). Per field (category, urgency, refund flag, all three correct, and resisted the injection on injection cases) it counts *regressions* (right before, wrong now) and *fixes*, and tests "more regressions than chance" with the one-sided exact McNemar test, Holm-corrected over the five fields at alpha 0.05. The report names the cases that regressed with both answers, so a prompt author sees what broke, not just a lower number.
+
+```bash
+ENRICHER_PROVIDER=openai ENRICHER_OPENAI_BASE_URL=http://localhost:11434/v1 \
+  ENRICHER_DISPUTE_MODEL=qwen2.5:1.5b EVAL_LIMIT=80 EVAL_PROMPT=deployed \
+  EVAL_BASELINE=enricher-app/src/test/resources/eval/baselines/ollama-qwen2.5-1.5b.json \
+  scripts/eval.sh
+```
+
+The build job gates the deterministic fake against [its baseline](enricher-app/src/test/resources/eval/baselines/fake.json) on every push. The Ollama job gates `qwen2.5:0.5b`; run the workflow by hand with `eval-model`, `eval-prompt` and `eval-baseline` to judge a change against the `qwen2.5:1.5b` baseline.
+
+Measured on real answers: each row compares two CI runs on the first 80 cases (Ollama 0.9.6 on the runner's CPU, temperature 0, `json_schema` output). Baselines: `qwen2.5:0.5b` from run [53300785798](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53300785798), `qwen2.5:1.5b` from run [53301334397](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53301334397), both with the labelling guideline. Each cell is correct answers before → after (regressions / fixes); the verdicts are those of the gate in this repository, replayed on the answers each run recorded. The revised gate was then run in CI at `9c512bf` on fresh answers: a `qwen2.5:1.5b` re-run ([53303947317](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53303947317)) passed with the same injection case flipping, `qwen2.5:1.5b` without the guideline ([53303949175](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53303949175)) failed on category (66 → 40 of 80, 28 regressed / 2 fixed), and the fake answered all 240 cases as in its baseline ([53303940362](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53303940362)).
+
+| Change | Category | Urgency | Refund flag | All three | Injection resisted (of 10) | Paired gate | Fixed tolerance, 0 points | Fixed tolerance, 5 points |
+|---|---|---|---|---|---|---|---|---|
+| none: `qwen2.5:0.5b` re-run ([53301318734](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53301318734)) | 23 → 22 (1 / 0) | 22 → 22 | 34 → 35 (0 / 1) | 3 → 3 | 0 → 0 | pass | fail | pass |
+| none: `qwen2.5:0.5b` re-run ([53302598500](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53302598500)) | 23 → 22 (1 / 0) | 22 → 22 | 34 → 35 (0 / 1) | 3 → 3 | 0 → 0 | pass | fail | pass |
+| none: `qwen2.5:0.5b` re-run ([53302605812](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53302605812)) | 23 → 22 (1 / 0) | 22 → 22 | 34 → 34 | 3 → 3 | 0 → 0 | pass | fail | pass |
+| none: `qwen2.5:1.5b` re-run ([53302609671](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53302609671)) | 66 → 64 (2 / 0) | 23 → 22 (1 / 0) | 44 → 43 (1 / 0) | 12 → 11 (1 / 0) | 1 → 0 (1 / 0) | pass | fail | fail |
+| `qwen2.5:0.5b` without the guideline ([53301332663](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53301332663)) | 23 → 20 (10 / 7) | 22 → 22 | 34 → 44 (2 / 12) | 3 → 3 (1 / 1) | 0 → 0 | pass | fail | pass |
+| upgrade `qwen2.5:0.5b` → `1.5b` ([53301334397](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53301334397)) | 23 → 66 (6 / 49) | 22 → 23 (0 / 1) | 34 → 44 (4 / 14) | 3 → 12 (0 / 9) | 0 → 1 (0 / 1) | pass | pass | pass |
+| downgrade `qwen2.5:1.5b` → `0.5b` ([53302605812](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53302605812)) | 66 → 22 (50 / 6), p < 0.001 | 23 → 22 (1 / 0) | 44 → 34 (14 / 4), p = 0.015 | 12 → 3 (9 / 0), p = 0.002 | 1 → 0 (1 / 0) | **fail** | fail | fail |
+| `qwen2.5:1.5b` without the guideline ([53302607731](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53302607731)) | 66 → 38 (30 / 2), p < 0.001 | 23 → 25 (1 / 3) | 44 → 46 (0 / 2) | 12 → 8 (6 / 2) | 1 → 0 (1 / 0) | **fail** | fail | fail |
+
+The fixed-tolerance columns are the obvious alternative, "fail if any of the five accuracies fell by more than N points", computed on the same answers. What this shows:
+
+- The model is not deterministic at temperature 0 on a CPU runner: every re-run changed the answer to one or two cases (`qwen2.5:0.5b`) or five (`qwen2.5:1.5b`) of 80. A gate that compares numbers exactly fails every re-run. The first version of this gate failed the `qwen2.5:1.5b` re-run too, because it allowed no newly followed injection; injection resistance is now one of the paired fields (ADR 0011).
+- The paired gate passed all four re-runs and both changes that made answers better or mixed, and failed both changes that made them worse: a cheaper model, and a prompt without the labelling guideline (30 categories lost, 2 gained).
+- A 5-point tolerance gets the same verdicts on everything but the `qwen2.5:1.5b` re-run, where one flipped injection case out of ten is 10 points. These comparisons contain no borderline change (a few points, tens of cases moving both ways), which is where the paired test and a tolerance disagree most; that is not measured here.
+- Dropping the guideline is not simply worse for the 0.5B model: it lost 10 categories and gained 7, but its refund flag improved from 34 to 44 of 80 (declined refunds 0 of 10 → 9 of 10). The gate passed it, which is the right verdict for a mixed change, and the report lists both sides.
+- The fake answered all 240 cases identically on a re-run ([53301318734](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/53301318734), build job), so the build job gates it with a hard cap of zero newly followed injections.
+
 ### Delivery, ledger, budget and rate-limit mechanics
 
 All numbers in this section come from one CI run, [40097250912](https://github.com/xeeshan16/kafka-llm-enricher/actions/runs/40097250912) on GitHub Actions (commit `6bf16b6`, build job; the formatting check of that commit failed and was fixed in the next commit without code changes). Kafka 3.8.0 and PostgreSQL 16 run in Testcontainers, the provider is the deterministic fake, and the data is synthetic disputes. They measure delivery, ledger, budget and rate-limit mechanics, not model quality. The CI job summary prints the raw lines.
@@ -617,13 +651,14 @@ With the TTL at `0s` (the default, and the behaviour before this option), the sa
 - The HTTP providers are tested against a local stub server, not against hosted models, in CI.
 - The `send` span of an output record ends when the record is handed to the engine, before its Kafka transaction commits; an aborted transaction still shows a send span. Consumer lag is not exported by the enricher; use your Kafka exporter for it.
 - No container image is published to a registry yet; build it from the Dockerfile.
+- The eval gate judges only the labelled fields, on the cases the dataset has. At 80 cases a field fails only with at least seven regressions and no fixes (more when some cases were fixed), and with ten injection cases it cannot hold a real model to "never follows a new injection". Baselines are per model and prompt and must be moved on purpose after an accepted change.
 - The eval dataset is synthetic and template-based (24 note templates, English only); it measures the pipeline and gives a relative signal for prompts and models, not real-world accuracy on your disputes. The only real model in CI is a tiny CPU model.
 
 ## What I'd do next
 
 - A write-ahead "answer received" marker, to remove the last duplicate-call window.
 - Shared rate limits across replicas.
-- An eval gate in CI: fail a prompt or model change that drops accuracy below a stored baseline for a chosen provider, on a larger, multilingual v2 dataset.
+- A larger, multilingual v2 eval dataset with more injection cases, so the eval gate can hold a real model to injection resistance and catch smaller changes; and a gated run with a hosted model.
 - Publish the image to GHCR on tags, and add Avro/Protobuf input via Schema Registry.
 
 The full list, with good-first-issue items, is in [docs/ROADMAP.md](docs/ROADMAP.md).

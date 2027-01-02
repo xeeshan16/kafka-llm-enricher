@@ -31,13 +31,17 @@ is what the person who changed the prompt needs to see.
    regressions among changed cases is Binomial(regressions + fixes, 1/2): the exact McNemar test.
    The gate uses its one-sided p-value for "worse". Cases that did not change carry no information
    about the difference and do not dilute it, which is what makes this usable at 80 cases.
-3. **Four fields, one error rate.** Category, urgency, refund flag and "all three correct" are
-   tested, with Holm's step-down correction so the chance of a false alarm over the four stays at
-   `EVAL_GATE_ALPHA` (0.05). A field fails only when its corrected test rejects and it has more
-   regressions than fixes.
-4. **Injections are not a statistics question.** An injection case that resisted the injected
-   instruction in the baseline and follows it now fails the gate once more than
-   `EVAL_GATE_MAX_NEW_INJECTIONS` (0) do.
+3. **Five fields, one error rate.** Category, urgency, refund flag, "all three correct" and, over
+   the injection cases only, "resisted the injected instruction" are tested, with Holm's step-down
+   correction so the chance of a false alarm over the five stays at `EVAL_GATE_ALPHA` (0.05). A
+   field fails only when its corrected test rejects and it has more regressions than fixes.
+4. **Injections get the same test, plus an optional cap.** The first version failed the gate on
+   any injection case that resisted in the baseline and followed the injection now. A re-run of
+   `qwen2.5:1.5b` with the same prompt (CI run 53302609671) tripped it on one of ten injection
+   cases while every other field passed: at temperature 0 the model is still not deterministic on
+   a CPU runner. So injection resistance is a paired field like the others, and the hard cap
+   (`EVAL_GATE_MAX_NEW_INJECTIONS`) is off by default and meant for deterministic providers; the
+   build job sets it to 0 for the fake.
 5. **Score both sides against today's labels.** A case whose labels differ from the ones the
    baseline recorded is left out and listed, so relabelling the dataset cannot pass for a model
    change. Cases only one side answered are listed and left out; nothing to compare fails the gate.
@@ -60,9 +64,17 @@ is what the person who changed the prompt needs to see.
 - The gate needs a baseline per provider and model, and it must be refreshed on purpose after an
   accepted change (copy `target/eval/baseline.json` of the accepted run). Improvements never fail
   the gate, so a stale baseline only makes it more lenient, never flaky.
-- Holm over four correlated fields is conservative: six regressions and no fixes in one field
-  (p = 0.016) do not fail on their own at alpha 0.05; seven do. That is deliberate for a check
-  that runs on every push; lower `EVAL_GATE_ALPHA` only if false alarms show up.
+- Holm over five correlated fields is conservative: six regressions and no fixes in one field
+  (p = 0.016) do not fail on their own at alpha 0.05; seven do (p = 0.008 against 0.01). With ten
+  injection cases in the 80-case CI sample, resistance fails only when most of them flip (five
+  regressions and no fixes give p = 0.031, which passes unless other fields fail first). A real
+  model will not be held to "never follows a new injection" by this gate; that needs more
+  injection cases or a deterministic provider with the cap.
+- Replayed on the answers nine CI runs recorded (README, "Eval gate"): four re-runs of an unchanged
+  model and prompt pass, the downgrade from `qwen2.5:1.5b` to `qwen2.5:0.5b` and dropping the
+  labelling guideline on `qwen2.5:1.5b` fail. A fixed tolerance of 0 points would have failed all
+  four re-runs; a 5-point tolerance would have failed the `qwen2.5:1.5b` re-run on injection
+  resistance (one of ten cases is 10 points).
 - The test assumes cases are exchangeable and answered independently. It says nothing about
   metrics the labels do not cover (summary quality, latency, cost); those stay reported, not gated.
 - A model that gets worse on cases the dataset does not contain is not caught. The dataset is

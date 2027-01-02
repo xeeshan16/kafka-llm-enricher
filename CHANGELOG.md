@@ -7,6 +7,20 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Eval gate: with `EVAL_BASELINE` set, the eval harness compares this run's answers with a stored
+  baseline run case by case (one-sided exact McNemar test per field, Holm-corrected over category,
+  urgency, refund flag, all three correct and injection resistance) and fails when they got worse.
+  The report lists the regressed cases with both answers. `EVAL_GATE=report`, `EVAL_GATE_ALPHA`,
+  and `EVAL_GATE_MAX_NEW_INJECTIONS`, an optional hard cap for deterministic providers. See
+  ADR 0011.
+- Every eval run writes its answers to `enricher-app/target/eval/baseline.json`; CI also prints
+  them as an `EVAL_BASELINE_JSON` log line. Stored baselines for the fake (240 cases),
+  `qwen2.5:0.5b` and `qwen2.5:1.5b` (80 cases each) under `enricher-app/src/test/resources/eval/baselines/`.
+- `EVAL_PROMPT=deployed` runs the eval with the prompt of `application.yml`, without the labelling
+  guideline (prompt version `eval-v1-deployed`).
+- CI: the build job gates the fake against its baseline; the informational Ollama job gates
+  against a stored baseline too. `workflow_dispatch` inputs `eval-model`, `eval-prompt` and
+  `eval-baseline` run the Ollama eval for another model, prompt or baseline.
 - Scheduled ledger retention, `enricher.ledger.retention.*` (off by default): removes completed
   results older than `completed-results` (30d), leases that lapsed more than `expired-leases` ago
   without being completed or released (1d), and budget windows older than `budget-windows` (400d),
